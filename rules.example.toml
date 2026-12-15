@@ -1,0 +1,16 @@
+min_score = 4
+min_margin = 2.0
+
+[[vault]]
+name = "acme"
+dest = "/Users/you/vaults/acme-vault/raw_sources"
+keywords = ["acme", "acme corp", "widget launch"]
+
+[[vault]]
+name = "garden-club"
+dest = "/Users/you/vaults/garden-vault/raw_sources"
+keywords = ["garden club", "seed swap", "greenhouse"]
+
+[[vault]]
+name = "job-hunt"
+keywords = ["recruiter", "cover letter", "job offer"]

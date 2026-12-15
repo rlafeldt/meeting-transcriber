@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.meeting-router</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/you/.cargo/bin/meeting-router</string>
+        <string>--scan</string>
+        <string>/Users/you/meetings</string>
+    </array>
+    <key>WatchPaths</key>
+    <array>
+        <string>/Users/you/meetings</string>
+        <string>/Users/you/meetings/memos</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>120</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/you/Library/Logs/meeting-router.launchd.log</string>
+</dict>
+</plist>
