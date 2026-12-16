@@ -58,6 +58,7 @@ impl Element {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementCopyAttributeValue(element: CFTypeRef, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
@@ -78,12 +79,13 @@ pub fn of_app(bundle_id: &str, depth_inside: impl Fn(&Element) -> usize) -> Vec<
     if running.is_empty() || !may_read(true) {
         return Vec::new();
     }
+    let every_app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateSystemWide()) };
+    unsafe { AXUIElementSetMessagingTimeout(every_app.as_CFTypeRef(), ANSWER_WITHIN_S) };
     let mut reader = Reader { read: 0, until: Instant::now() + LONGEST_READ };
     let mut windows = Vec::new();
     for pid in running {
         let app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateApplication(pid)) };
-        unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), ANSWER_WITHIN_S) };
-        for window in listed(&app, "AXWindows") {
+        for window in reader.listed(&app, "AXWindows") {
             let mut element = reader.labels(&window);
             let depth = depth_inside(&element);
             element.children = reader.children(&window, depth);
@@ -109,11 +111,11 @@ impl Reader {
     fn labels(&mut self, element: &CFType) -> Element {
         self.read += 1;
         Element {
-            role: text(element, "AXRole"),
-            title: text(element, "AXTitle"),
-            value: text(element, "AXValue"),
-            description: text(element, "AXDescription"),
-            identifier: text(element, "AXIdentifier"),
+            role: self.text(element, "AXRole"),
+            title: self.text(element, "AXTitle"),
+            value: self.text(element, "AXValue"),
+            description: self.text(element, "AXDescription"),
+            identifier: self.text(element, "AXIdentifier"),
             children: Vec::new(),
         }
     }
@@ -123,8 +125,8 @@ impl Reader {
         if depth == 0 {
             return children;
         }
-        for child in listed(element, "AXChildren") {
-            if self.read >= MOST_ELEMENTS || Instant::now() >= self.until {
+        for child in self.listed(element, "AXChildren") {
+            if self.read >= MOST_ELEMENTS {
                 break;
             }
             let mut found = self.labels(&child);
@@ -135,22 +137,25 @@ impl Reader {
         }
         children
     }
-}
 
-fn attribute(element: &CFType, name: &str) -> Option<CFType> {
-    let mut value: CFTypeRef = std::ptr::null();
-    let name = CFString::new(name);
-    let failed = unsafe { AXUIElementCopyAttributeValue(element.as_CFTypeRef(), name.as_concrete_TypeRef(), &mut value) };
-    (failed == 0 && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
-}
+    fn attribute(&self, element: &CFType, name: &str) -> Option<CFType> {
+        if Instant::now() >= self.until {
+            return None;
+        }
+        let mut value: CFTypeRef = std::ptr::null();
+        let name = CFString::new(name);
+        let failed = unsafe { AXUIElementCopyAttributeValue(element.as_CFTypeRef(), name.as_concrete_TypeRef(), &mut value) };
+        (failed == 0 && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
+    }
 
-fn text(element: &CFType, name: &str) -> String {
-    attribute(element, name).and_then(|value| value.downcast::<CFString>()).map(|text| text.to_string()).unwrap_or_default()
-}
+    fn text(&self, element: &CFType, name: &str) -> String {
+        self.attribute(element, name).and_then(|value| value.downcast::<CFString>()).map(|text| text.to_string()).unwrap_or_default()
+    }
 
-fn listed(element: &CFType, name: &str) -> Vec<CFType> {
-    let Some(list) = attribute(element, name).and_then(|value| value.downcast::<CFArray<*const c_void>>()) else { return Vec::new() };
-    list.iter().map(|item| unsafe { CFType::wrap_under_get_rule(*item) }).collect()
+    fn listed(&self, element: &CFType, name: &str) -> Vec<CFType> {
+        let Some(list) = self.attribute(element, name).and_then(|value| value.downcast::<CFArray<*const c_void>>()) else { return Vec::new() };
+        list.iter().map(|item| unsafe { CFType::wrap_under_get_rule(*item) }).collect()
+    }
 }
 
 #[cfg(test)]
