@@ -8,6 +8,11 @@ use transcriber::store::clock;
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--calls-in-progress"] {
+        let calls = transcriber::store::list_calls(&Config::load()?.meetings_dir);
+        println!("{}", calls.iter().filter(|call| call.in_progress).count());
+        return Ok(());
+    }
     let (input, seconds) = match args.as_slice() {
         [flag, mic, system] if flag == "--replay" => {
             let longest = capture::wav_seconds(mic.as_ref())?.max(capture::wav_seconds(system.as_ref())?);

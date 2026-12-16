@@ -13,6 +13,7 @@ struct Recorder {
     config: Config,
     engine: Arc<LazyEngine>,
     session: Mutex<Option<Session>>,
+    saving: Mutex<()>,
     last_call: Mutex<Option<RecordedCall>>,
     problems: Mutex<Vec<String>>,
 }
@@ -24,7 +25,7 @@ struct Snapshot {
     lines: Vec<Line>,
     my_name: String,
     shortcut: String,
-    model_ready: bool,
+    model_loaded: Option<bool>,
     problems: Vec<String>,
 }
 
@@ -37,7 +38,7 @@ fn snapshot(recorder: tauri::State<Recorder>) -> Snapshot {
         lines: session.as_ref().map(Session::lines).unwrap_or_default(),
         my_name: recorder.config.my_name.clone(),
         shortcut: recorder.config.shortcut.clone(),
-        model_ready: recorder.engine.is_loaded(),
+        model_loaded: recorder.engine.loaded(),
         problems: recorder.problems.lock().unwrap().clone(),
     }
 }
@@ -53,7 +54,9 @@ fn stop(handle: AppHandle) -> Result<Option<Summary>, String> {
 }
 
 #[tauri::command]
-fn open_file(path: String, reveal: bool) -> Result<(), String> {
+fn open_last_call(recorder: tauri::State<Recorder>, reveal: bool) -> Result<(), String> {
+    let Some(summary) = recorder.last_call.lock().unwrap().as_ref().map(RecordedCall::summary) else { return Ok(()) };
+    let Some(path) = summary.transcript.or_else(|| summary.audio.into_iter().next()) else { return Ok(()) };
     let mut command = std::process::Command::new("open");
     if reveal {
         command.arg("-R");
@@ -62,12 +65,13 @@ fn open_file(path: String, reveal: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn rename_speaker(recorder: tauri::State<Recorder>, from: String, to: String) -> Result<(), String> {
+fn rename_speaker(recorder: tauri::State<Recorder>, line: String, to: String) -> Result<(), String> {
+    let Ok(_not_saving) = recorder.saving.try_lock() else { return Err(STILL_SAVING.into()) };
     if let Some(session) = recorder.session.lock().unwrap().as_ref() {
-        session.rename(&from, &to);
+        session.rename(&line, &to);
         return Ok(());
     }
-    recorder.last_call.lock().unwrap().as_mut().map_or(Ok(()), |call| call.rename(&from, &to))
+    recorder.last_call.lock().unwrap().as_mut().map_or(Ok(()), |call| call.rename(&line, &to))
 }
 
 #[tauri::command]
@@ -78,8 +82,11 @@ fn known_names(recorder: tauri::State<Recorder>) -> Vec<String> {
     recorder.last_call.lock().unwrap().as_ref().map(RecordedCall::known_names).unwrap_or_default()
 }
 
+const STILL_SAVING: &str = "The call that just ended is still being saved. Try again in a moment.";
+
 fn start_recording(handle: &AppHandle) -> Result<(), String> {
     let recorder = handle.state::<Recorder>();
+    let Ok(_not_saving) = recorder.saving.try_lock() else { return Err(STILL_SAVING.into()) };
     let mut session = recorder.session.lock().unwrap();
     if session.is_some() {
         return Ok(());
@@ -107,6 +114,7 @@ fn input_from_environment() -> Input {
 
 fn stop_recording(handle: &AppHandle) -> Result<Option<Summary>, String> {
     let recorder = handle.state::<Recorder>();
+    let _saving = recorder.saving.lock().unwrap();
     let session = recorder.session.lock().unwrap().take();
     let Some(call) = session.map(Session::stop).transpose()? else { return Ok(None) };
     let summary = call.summary();
@@ -155,10 +163,11 @@ fn main() {
             config,
             engine: engine.clone(),
             session: Mutex::new(None),
+            saving: Mutex::new(()),
             last_call: Mutex::new(None),
             problems: Mutex::new(problems),
         })
-        .invoke_handler(tauri::generate_handler![snapshot, start, stop, open_file, rename_speaker, known_names])
+        .invoke_handler(tauri::generate_handler![snapshot, start, stop, open_last_call, rename_speaker, known_names])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -176,7 +185,7 @@ fn main() {
                     handle.state::<Recorder>().problems.lock().unwrap().push(e.clone());
                     let _ = handle.emit("problem", e);
                 }
-                let _ = handle.emit("model-ready", ());
+                let _ = handle.emit("model-loaded", engine.loaded() == Some(true));
             });
             Ok(())
         })

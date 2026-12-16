@@ -22,19 +22,22 @@ impl Engine {
     pub fn load(model: &Path) -> Result<Self, String> {
         whisper_rs::install_logging_hooks();
         if !model.exists() {
-            return Err(format!("speech model not found at {}", model.display()));
+            return Err(format!(
+                "The speech model is missing at {}. Download it as the README's Install section shows.",
+                model.display()
+            ));
         }
-        let path = model.to_str().ok_or("speech model path is not valid UTF-8")?;
+        let path = model.to_str().ok_or("The speech model's path is not valid UTF-8.")?;
         let mut params = WhisperContextParameters::default();
         params.use_gpu(true);
         params.flash_attn(true);
         WhisperContext::new_with_params(path, params)
             .map(|ctx| Self { ctx })
-            .map_err(|e| format!("could not load the speech model: {e}"))
+            .map_err(|e| format!("The speech model could not be loaded ({e})."))
     }
 
     pub fn transcriber(&self, config: &Config) -> Result<Transcriber, String> {
-        let state = self.ctx.create_state().map_err(|e| format!("speech model state: {e}"))?;
+        let state = self.ctx.create_state().map_err(|e| format!("The speech model could not start ({e})."))?;
         Ok(Transcriber {
             state,
             languages: config.languages.clone(),
@@ -57,8 +60,8 @@ impl LazyEngine {
         self.cell.get_or_init(|| Engine::load(&self.model)).as_ref().map_err(Clone::clone)
     }
 
-    pub fn is_loaded(&self) -> bool {
-        self.cell.get().is_some()
+    pub fn loaded(&self) -> Option<bool> {
+        self.cell.get().map(Result::is_ok)
     }
 }
 
@@ -94,7 +97,7 @@ impl Transcriber {
             .state
             .pcm_to_mel(audio, THREADS)
             .and_then(|_| self.state.lang_detect(0, THREADS))
-            .map_err(|e| format!("language identification failed: {e}"))?;
+            .map_err(|e| format!("One sentence was skipped: its language could not be identified ({e})."))?;
         let score = |language: &String| {
             whisper_rs::get_lang_id(language).and_then(|id| likelihood.get(id as usize).copied()).unwrap_or(0.0)
         };
@@ -111,13 +114,13 @@ impl Transcriber {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        self.state.full(params, audio).map_err(|e| format!("transcription failed: {e}"))?;
+        self.state.full(params, audio).map_err(|e| format!("One sentence was skipped: transcription failed ({e})."))?;
         let mut text = String::new();
         for segment in self.state.as_iter() {
             if segment.no_speech_probability() > INVENTED_ON_SILENCE {
                 continue;
             }
-            text.push_str(&segment.to_str_lossy().map_err(|e| format!("transcription text: {e}"))?);
+            text.push_str(&segment.to_str_lossy().map_err(|e| format!("One sentence was skipped: its text could not be read ({e})."))?);
         }
         Ok(text.trim().to_string())
     }

@@ -6,14 +6,14 @@ pub struct Spoken<'a> {
     pub speech_s: f32,
 }
 
-pub const SAME_VOICE: f32 = 0.45;
+pub const GROUPED_AS_ONE_VOICE: f32 = 0.45;
 const ENOUGH_SPEECH_S: f32 = 1.0;
 const REAL_SPEAKER_SHARE: f32 = 0.02;
 const REAL_SPEAKER_S: (f32, f32) = (2.0, 10.0);
 
-pub fn group(spoken: &[Spoken]) -> Vec<usize> {
+pub fn group(spoken: &[Spoken], alike: &dyn Fn(usize, usize) -> f32) -> Vec<usize> {
     let clear: Vec<usize> = (0..spoken.len()).filter(|i| spoken[*i].speech_s >= ENOUGH_SPEECH_S).collect();
-    let mut groups = merge_alike(&clear, spoken);
+    let mut groups = merge_alike(&clear, alike);
     let seconds = |group: &[usize]| group.iter().map(|i| spoken[*i].speech_s).sum::<f32>();
     groups.sort_by(|a, b| seconds(b).total_cmp(&seconds(a)));
     let everything: f32 = spoken.iter().map(|s| s.speech_s).sum();
@@ -46,13 +46,13 @@ pub fn average<'a>(spoken: impl Iterator<Item = &'a Spoken<'a>>) -> Vec<f32> {
     unit(&sum)
 }
 
-fn merge_alike(members: &[usize], spoken: &[Spoken]) -> Vec<Vec<usize>> {
+fn merge_alike(members: &[usize], alike_spoken: &dyn Fn(usize, usize) -> f32) -> Vec<Vec<usize>> {
     let n = members.len();
     let mut groups: Vec<Vec<usize>> = members.iter().map(|i| vec![*i]).collect();
     let mut alike = vec![vec![0.0; n]; n];
     for a in 0..n {
         for b in a + 1..n {
-            alike[a][b] = likeness(spoken[members[a]].print, spoken[members[b]].print);
+            alike[a][b] = alike_spoken(members[a], members[b]);
             alike[b][a] = alike[a][b];
         }
     }
@@ -67,7 +67,7 @@ fn merge_alike(members: &[usize], spoken: &[Spoken]) -> Vec<Vec<usize>> {
             .filter(|i| *i != top && open[*i])
             .max_by(|a, b| alike[top][*a].total_cmp(&alike[top][*b]).then((Some(*a) == before).cmp(&(Some(*b) == before))));
         match best {
-            Some(next) if alike[top][next] >= SAME_VOICE => {
+            Some(next) if alike[top][next] >= GROUPED_AS_ONE_VOICE => {
                 if Some(next) != before {
                     chain.push(next);
                     continue;
@@ -100,7 +100,7 @@ mod tests {
     fn speakers(said: &[([f32; 2], f32)]) -> Vec<usize> {
         let prints: Vec<Vec<f32>> = said.iter().map(|(print, _)| unit(print)).collect();
         let spoken: Vec<Spoken> = prints.iter().zip(said).map(|(print, (_, speech_s))| Spoken { print, speech_s: *speech_s }).collect();
-        group(&spoken)
+        group(&spoken, &|a, b| likeness(spoken[a].print, spoken[b].print))
     }
 
     #[test]

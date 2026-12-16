@@ -10,7 +10,7 @@ let ticker = null;
 let summary = null;
 let following = true;
 let idleHint = "";
-let modelReady = false;
+let modelLoaded = null;
 let unnamed = [];
 
 const clock = (seconds) => {
@@ -38,19 +38,27 @@ const recordedAudio = () => summary?.audio.length > 0;
 function describe() {
   const state = document.body.dataset.state;
   const heard = lines.childElementCount > 0;
-  const loading = modelReady ? "" : "Loading speech model";
+  const model = { null: "loading", true: "ready", false: "missing" }[modelLoaded];
   el("status").textContent = {
-    idle: loading,
-    recording: loading || "Recording",
+    idle: { loading: "Loading speech model", ready: "", missing: "No speech model" }[model],
+    recording: { loading: "Loading speech model", ready: "Recording", missing: "Recording audio only" }[model],
     saving: "Saving",
     saved: summary?.transcript ? "Saved" : recordedAudio() ? "Audio saved" : "Nothing recorded",
   }[state];
   el("hint").hidden = heard;
   el("hint").textContent = {
     idle: idleHint,
-    recording: modelReady ? "Listening. Text appears as people speak." : "Recording. Text appears once the speech model has loaded.",
+    recording: {
+      loading: "Recording. Text appears once the speech model has loaded.",
+      ready: "Listening. Text appears as people speak.",
+      missing: "Recording audio only. The speech model did not load, so no text will appear.",
+    }[model],
     saving: "Finishing the transcript.",
-    saved: recordedAudio() ? "No speech was heard, so there is no transcript. The audio was kept." : "No sound reached the app.",
+    saved: !recordedAudio()
+      ? "No sound reached the app."
+      : model === "missing"
+        ? "The speech model did not load, so there is no transcript. The audio was kept."
+        : "No speech was heard, so there is no transcript. The audio was kept.",
   }[state];
 }
 
@@ -94,6 +102,7 @@ function createLine(id, start) {
   row.innerHTML = '<button class="speaker" title="Rename"></button><time></time><p></p>';
   row.querySelector(".speaker").addEventListener("click", () => editName(row));
   row.dataset.start = start;
+  row.dataset.line = id;
   rows.set(id, row);
   let next = null;
   for (let other = lines.lastElementChild; other && Number(other.dataset.start) > start; other = other.previousElementSibling) next = other;
@@ -112,6 +121,7 @@ function showLine({ id, track, speaker, start_s, text, partial }) {
   row.classList.toggle("me", track === "mic");
   row.classList.toggle("them", track !== "mic");
   row.classList.toggle("partial", partial);
+  row.toggleAttribute("aria-hidden", partial);
   row.querySelector("time").textContent = clock(start_s);
   row.querySelector("p").textContent = text;
   setSpeaker(row, speaker);
@@ -122,12 +132,13 @@ function showLine({ id, track, speaker, start_s, text, partial }) {
 function setSpeaker(row, speaker) {
   row.dataset.speaker = speaker;
   row.querySelector(".speaker").textContent = speaker;
+  row.querySelector(".speaker").setAttribute("aria-label", `Rename ${speaker}`);
   groupWithPrevious(row);
   groupWithPrevious(row.nextElementSibling);
 }
 
-function showSpeakers({ lines: changed, unnamed: names }) {
-  for (const { id, speaker } of changed) {
+function showSpeakers({ relabels, unnamed: names }) {
+  for (const { id, speaker } of relabels) {
     if (rows.has(id)) setSpeaker(rows.get(id), speaker);
   }
   unnamed = names;
@@ -155,6 +166,7 @@ function clearestRow(name) {
 
 async function editName(row) {
   if (!row || row.classList.contains("partial") || row.querySelector(".name-field")) return;
+  if (document.body.dataset.state === "saving") return;
   const names = await invoke("known_names");
   el("known-names").replaceChildren(...names.map((name) => new Option(name, name)));
   const from = row.dataset.speaker;
@@ -172,23 +184,27 @@ async function editName(row) {
   field.select();
 
   let open = true;
-  const close = async (save) => {
+  const close = async (save, byKeyboard) => {
     if (!open) return;
     open = false;
     const to = field.value.trim();
     field.remove();
     row.classList.remove("naming-row");
+    if (byKeyboard) {
+      const name = row.querySelector(".speaker");
+      (name.offsetParent ? name : transcript).focus({ preventScroll: true });
+    }
     if (!save || !to || to === from) return;
     try {
-      await invoke("rename_speaker", { from, to });
+      await invoke("rename_speaker", { line: row.dataset.line, to });
     } catch (error) {
       problem(String(error));
     }
   };
-  field.addEventListener("blur", () => close(true));
+  field.addEventListener("blur", () => close(true, false));
   field.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") close(true);
-    if (event.key === "Escape") close(false);
+    if (event.key === "Enter") close(true, true);
+    if (event.key === "Escape") close(false, true);
   });
 }
 
@@ -204,8 +220,8 @@ async function start() {
     await invoke("start");
   } catch (error) {
     problem(`Recording did not start: ${error}`);
-    toggle.disabled = false;
   }
+  toggle.disabled = document.body.dataset.state === "saving";
 }
 
 async function stop() {
@@ -229,8 +245,8 @@ async function stop() {
 
 toggle.addEventListener("click", () => (document.body.dataset.state === "recording" ? stop() : start()));
 el("dismiss").addEventListener("click", clearProblems);
-el("open-transcript").addEventListener("click", () => invoke("open_file", { path: summary.transcript, reveal: false }));
-el("show-files").addEventListener("click", () => invoke("open_file", { path: summary.transcript ?? summary.audio[0], reveal: true }));
+el("open-transcript").addEventListener("click", () => invoke("open_last_call", { reveal: false }));
+el("show-files").addEventListener("click", () => invoke("open_last_call", { reveal: true }));
 el("latest").addEventListener("click", () => transcript.scrollTo({ top: transcript.scrollHeight }));
 
 new IntersectionObserver(
@@ -250,8 +266,8 @@ listen("started", () => {
   runClock(0);
   setState("recording");
 });
-listen("model-ready", () => {
-  modelReady = true;
+listen("model-loaded", ({ payload }) => {
+  modelLoaded = payload;
   describe();
 });
 listen("problem", ({ payload }) => problem(payload));
@@ -264,7 +280,7 @@ listen("session", ({ payload }) => {
 
 (async () => {
   const now = await invoke("snapshot");
-  modelReady ||= now.model_ready;
+  modelLoaded ??= now.model_loaded;
   idleHint = `Press ${keys(now.shortcut)} in any app to start recording.`;
   el("me-label").textContent = now.my_name;
   now.problems.forEach(problem);

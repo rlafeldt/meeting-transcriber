@@ -32,6 +32,13 @@ impl Track {
         }
     }
 
+    pub fn in_words(self) -> &'static str {
+        match self {
+            Track::Mic => "your microphone",
+            Track::System => "the call",
+        }
+    }
+
     pub fn file_tag(self) -> &'static str {
         match self {
             Track::Mic => "mic",

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::store::write_atomic;
 use crate::speakers::{Spoken, average, closest};
 
-const SAME_PERSON: f32 = 0.6;
+const RECOGNISED_AS_A_SAVED_VOICE: f32 = 0.6;
 const ENOUGH_TO_LEARN_S: f32 = 5.0;
 const MOST_REMEMBERED_S: f32 = 600.0;
 
@@ -43,7 +43,7 @@ impl Voices {
 
     pub fn recognise(&self, print: &[f32]) -> Option<&str> {
         closest(print, self.known.iter().map(|v| v.print.as_slice()))
-            .filter(|(_, alike)| *alike >= SAME_PERSON)
+            .filter(|(_, alike)| *alike >= RECOGNISED_AS_A_SAVED_VOICE)
             .map(|(voice, _)| self.known[voice].name.as_str())
     }
 

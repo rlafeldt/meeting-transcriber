@@ -25,6 +25,12 @@ impl Default for Tuning {
     }
 }
 
+impl Tuning {
+    pub fn nothing_more_will_come() -> Self {
+        Self { end_silence: f32::NEG_INFINITY, ..Self::default() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Decision {
     pub finalize: Vec<Speech>,
@@ -105,6 +111,14 @@ mod tests {
         let d = decide(&[s(1.1, 1.8), s(4.2, 9.3)], 10.0, &Tuning::default());
         assert_eq!(d.finalize, [s(1.1, 1.8), s(4.2, 9.3)]);
         assert_eq!(d.drop_before, 9.3);
+    }
+
+    #[test]
+    fn speech_still_running_when_recording_stops_is_kept() {
+        let ended = Tuning::nothing_more_will_come();
+        assert_eq!(decide(&[s(0.2, 1.0), s(1.3, 2.0)], 2.0, &ended).finalize, [s(0.2, 2.0)]);
+        assert_eq!(decide(&[s(1.0, 2.03)], 2.0, &ended).finalize, [s(1.0, 2.03)]);
+        assert_eq!(decide(&[s(1.0, 30.0)], 30.0, &ended).ongoing_from, None);
     }
 
     #[test]

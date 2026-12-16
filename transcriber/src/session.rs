@@ -32,7 +32,7 @@ const SOUND_CHECK_AFTER: Duration = Duration::from_secs(4);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Line { id: String, track: Track, speaker: String, start_s: f32, text: String, partial: bool },
-    Speakers { lines: Vec<Relabel>, unnamed: Vec<String> },
+    Speakers { relabels: Vec<Relabel>, unnamed: Vec<String> },
     Level { track: Track, level: f32 },
     Notice { message: String },
 }
@@ -44,7 +44,7 @@ pub struct Summary {
     pub transcript: Option<PathBuf>,
     pub audio: Vec<PathBuf>,
     pub duration_s: f32,
-    pub lines: usize,
+    pub line_count: usize,
     pub unnamed: Vec<String>,
 }
 
@@ -63,26 +63,27 @@ impl Shared {
         (self.sink)(Event::Notice { message });
     }
 
-    fn text(&self, status: Status, duration_s: f32, conversation: &Conversation) -> String {
+    fn text(&self, status: Status, duration_s: f32, recorded: &[Track], conversation: &Conversation) -> String {
         let header = Header {
             started: self.started,
             duration_s,
             status,
             paths: &self.paths,
+            recorded,
             names_pending: status == Status::Complete && !conversation.unnamed().is_empty(),
         };
         store::render(&header, &conversation.lines())
     }
 
     fn save_live(&self, conversation: &Conversation) {
-        let text = self.text(Status::Recording, self.t0.elapsed().as_secs_f32(), conversation);
+        let text = self.text(Status::Recording, self.t0.elapsed().as_secs_f32(), &Track::ALL, conversation);
         if let Err(e) = store::write_atomic(&self.paths.live, &text) {
-            self.notice(format!("could not save the live transcript: {e}"));
+            self.notice(format!("The live transcript could not be updated, so Claude desktop will not see new lines. The call is still being recorded. ({e})"));
         }
     }
 
-    fn announce(&self, lines: Vec<Relabel>, conversation: &Conversation) {
-        (self.sink)(Event::Speakers { lines, unnamed: conversation.unnamed().to_vec() });
+    fn announce(&self, relabels: Vec<Relabel>, conversation: &Conversation) {
+        (self.sink)(Event::Speakers { relabels, unnamed: conversation.unnamed().to_vec() });
     }
 
     fn show_preview(&self, job: &Job, text: String) {
@@ -117,7 +118,7 @@ impl Shared {
             return;
         }
         if let Err(e) = conversation.voices_learned().save(&self.config.voices_file) {
-            self.notice(format!("could not save the voices: {e}"));
+            self.notice(format!("The voices from this call could not be saved, so its names will not be recognised next time. ({e})"));
         }
     }
 }
@@ -152,8 +153,24 @@ impl Session {
         whisper_rs::install_logging_hooks();
         let started = Local::now();
         let paths = CallPaths::new(&config.meetings_dir, started);
-        std::fs::create_dir_all(&paths.recordings)
-            .map_err(|e| format!("{}: {e}", paths.recordings.display()))?;
+        for dir in [config.meetings_dir.as_path(), &config.meetings_dir.join("live"), &paths.recordings] {
+            store::private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut recordings = Vec::new();
+        for track in Track::ALL {
+            let path = paths.audio(track);
+            let wav = store::private_file(&path)
+                .map_err(hound::Error::IoError)
+                .and_then(|file| hound::WavWriter::new(BufWriter::new(file), spec))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            recordings.push((track, wav));
+        }
         let saved_voices = Voices::load(&config.voices_file);
         let voices_readable = saved_voices.is_ok();
         if let Err(e) = &saved_voices {
@@ -169,23 +186,14 @@ impl Session {
             voices_readable,
             sink,
         });
-        let empty = shared.text(Status::Recording, 0.0, &shared.conversation.lock().unwrap());
+        let empty = shared.text(Status::Recording, 0.0, &Track::ALL, &shared.conversation.lock().unwrap());
         store::write_atomic(&shared.paths.live, &empty)
             .map_err(|e| format!("{}: {e}", shared.paths.live.display()))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(JobQueue::default());
         let mut threads = Vec::new();
-        for track in Track::ALL {
-            let path = shared.paths.audio(track);
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: SAMPLE_RATE,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let wav = hound::WavWriter::create(&path, spec)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+        for (track, wav) in recordings {
             let (tx, rx) = mpsc::channel();
             match &input {
                 Input::Devices => capture::spawn(track, tx, stop.clone()),
@@ -220,9 +228,9 @@ impl Session {
         self.shared.conversation.lock().unwrap().known_names()
     }
 
-    pub fn rename(&self, from: &str, to: &str) {
+    pub fn rename(&self, line_id: &str, to: &str) {
         let mut conversation = self.shared.conversation.lock().unwrap();
-        let changes = conversation.rename(from, to);
+        let changes = conversation.rename(line_id, to);
         self.shared.save_live(&conversation);
         self.shared.announce(changes, &conversation);
     }
@@ -234,8 +242,8 @@ impl Session {
     pub fn stop(mut self) -> Result<RecordedCall, String> {
         let duration_s = self.elapsed_s();
         self.wind_down();
-        let audio = Track::ALL.iter().map(|t| self.shared.paths.audio(*t)).filter(|p| keep_if_recorded(p)).collect();
-        let mut call = RecordedCall { shared: self.shared.clone(), duration_s, audio, saved_text: None };
+        let recorded = Track::ALL.into_iter().filter(|t| keep_if_recorded(&self.shared.paths.audio(*t))).collect();
+        let mut call = RecordedCall { shared: self.shared.clone(), duration_s, recorded, saved_text: None };
         call.save()?;
         let _ = std::fs::remove_file(&self.shared.paths.live);
         Ok(call)
@@ -256,7 +264,7 @@ impl Session {
 pub struct RecordedCall {
     shared: Arc<Shared>,
     duration_s: f32,
-    audio: Vec<PathBuf>,
+    recorded: Vec<Track>,
     saved_text: Option<String>,
 }
 
@@ -265,9 +273,9 @@ impl RecordedCall {
         let conversation = self.shared.conversation.lock().unwrap();
         Summary {
             transcript: self.saved_text.is_some().then(|| self.shared.paths.transcript.clone()),
-            audio: self.audio.clone(),
+            audio: self.recorded.iter().map(|t| self.shared.paths.audio(*t)).collect(),
             duration_s: self.duration_s,
-            lines: conversation.len(),
+            line_count: conversation.len(),
             unnamed: conversation.unnamed().to_vec(),
         }
     }
@@ -276,13 +284,13 @@ impl RecordedCall {
         self.shared.conversation.lock().unwrap().known_names()
     }
 
-    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+    pub fn rename(&mut self, line_id: &str, to: &str) -> Result<(), String> {
         let on_disk = std::fs::read_to_string(&self.shared.paths.transcript).ok();
         if on_disk != self.saved_text {
             return Err("The transcript file was changed or moved, so the name was not saved there. Edit the file directly.".into());
         }
         let shared = self.shared.clone();
-        let changes = shared.conversation.lock().unwrap().rename(from, to);
+        let changes = shared.conversation.lock().unwrap().rename(line_id, to);
         self.save()?;
         shared.announce(changes, &shared.conversation.lock().unwrap());
         Ok(())
@@ -294,7 +302,7 @@ impl RecordedCall {
             return Ok(());
         }
         let path = &self.shared.paths.transcript;
-        let text = self.shared.text(Status::Complete, self.duration_s, &conversation);
+        let text = self.shared.text(Status::Complete, self.duration_s, &self.recorded, &conversation);
         store::write_atomic(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
         self.saved_text = Some(text);
         self.shared.remember_voices(&conversation);
@@ -312,7 +320,7 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
     let mut transcriber = match engine.get().and_then(|e| e.transcriber(&shared.config)) {
         Ok(transcriber) => Some(transcriber),
         Err(e) => {
-            shared.notice(format!("{e}. Audio is still being recorded."));
+            shared.notice(format!("{e} Audio is still being recorded."));
             None
         }
     };
@@ -444,7 +452,7 @@ impl TrackWorker {
         if let Some(wav) = self.wav.take()
             && let Err(e) = wav.finalize()
         {
-            self.shared.notice(format!("could not finish the {} recording: {e}", self.track.file_tag()));
+            self.shared.notice(format!("The recording of {} was not closed properly and may be cut short. ({e})", self.track.in_words()));
         }
     }
 
@@ -466,7 +474,11 @@ impl TrackWorker {
         match WhisperVadContext::new(path, params) {
             Ok(vad) => Some(vad),
             Err(e) => {
-                self.shared.notice(format!("speech detection model failed to load ({e}); no live text for {}", self.track.file_tag()));
+                self.shared.notice(format!(
+                    "Speech detection could not start, so there is no text for {}. Audio is still being recorded. Check the file {}. ({e})",
+                    self.track.in_words(),
+                    path
+                ));
                 None
             }
         }
@@ -515,7 +527,7 @@ impl TrackWorker {
         }
         if let Err(e) = result {
             self.wav = None;
-            self.shared.notice(format!("the {} recording stopped: {e}", self.track.file_tag()));
+            self.shared.notice(format!("The recording of {} stopped, so the rest of it will be missing. Check the free disk space. ({e})", self.track.in_words()));
         }
     }
 
@@ -540,8 +552,7 @@ impl TrackWorker {
 
     fn finish_pending(&mut self) {
         let speech = self.detect();
-        let everything_ended = Tuning { end_silence: 0.0, ..Tuning::default() };
-        self.submit_finished(&decide(&speech, self.pending.len() as f32 / RATE, &everything_ended).finalize);
+        self.submit_finished(&decide(&speech, self.pending.len() as f32 / RATE, &Tuning::nothing_more_will_come()).finalize);
         self.drop_front(self.pending.len());
         self.analysed = 0;
     }
@@ -556,7 +567,10 @@ impl TrackWorker {
         params.set_max_speech_duration(12.0);
         params.set_speech_pad(100);
         match vad.segments_from_samples(params, &self.pending) {
-            Ok(segments) => segments.map(|s| Speech { start: s.start / 100.0, end: s.end / 100.0 }).collect(),
+            Ok(segments) => {
+                let buffered = self.pending.len() as f32 / RATE;
+                segments.map(|s| Speech { start: s.start / 100.0, end: (s.end / 100.0).min(buffered) }).collect()
+            }
             Err(_) => Vec::new(),
         }
     }
@@ -639,7 +653,7 @@ mod tests {
             voices_readable: true,
             sink: Arc::new(|_| {}),
         };
-        let mut call = RecordedCall { shared: Arc::new(shared), duration_s: 10.0, audio: Vec::new(), saved_text: None };
+        let mut call = RecordedCall { shared: Arc::new(shared), duration_s: 10.0, recorded: Vec::new(), saved_text: None };
         call.save().unwrap();
         call
     }
@@ -649,14 +663,14 @@ mod tests {
     }
 
     #[test]
-    fn naming_the_last_speaker_updates_the_file_and_remembers_the_voice() {
+    fn naming_the_only_unnamed_speaker_updates_the_file_and_remembers_the_voice() {
         let folder = folder("name");
         let mut call = recorded_call(&folder);
         let saved = |call: &RecordedCall| std::fs::read_to_string(&call.shared.paths.transcript).unwrap();
-        assert!(saved(&call).contains("names: pending"));
-        call.rename("Other side", "Ana").unwrap();
+        assert!(saved(&call).contains(meeting_router::NAMES_PENDING));
+        call.rename("system-1", "Ana").unwrap();
         assert!(saved(&call).contains("] Ana: Bom dia."));
-        assert!(!saved(&call).contains("names: pending"));
+        assert!(!saved(&call).contains(meeting_router::NAMES_PENDING));
         assert_eq!(Voices::load(&folder.0.join("voices.json")).unwrap().names(), ["Ana"]);
     }
 
@@ -665,7 +679,7 @@ mod tests {
         let folder = folder("edited");
         let mut call = recorded_call(&folder);
         std::fs::write(&call.shared.paths.transcript, "my notes").unwrap();
-        assert!(call.rename("Other side", "Ana").is_err());
+        assert!(call.rename("system-1", "Ana").is_err());
         assert_eq!(std::fs::read_to_string(&call.shared.paths.transcript).unwrap(), "my notes");
     }
 }

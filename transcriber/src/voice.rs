@@ -18,11 +18,11 @@ fn load(model: &Path) -> Result<Session, String> {
         .map_err(Clone::clone)?;
     Session::builder(environment)
         .and_then(|mut builder| builder.commit_from_file(model))
-        .map_err(|e| format!("could not load the voice model {}: {e}", model.display()))
+        .map_err(|e| format!("the voice model {} could not be loaded ({e}).", model.display()))
 }
 
 fn failed(e: ort::Error) -> String {
-    format!("voice model: {e}")
+    format!("The voice model failed on one sentence ({e}).")
 }
 
 const FRAME: usize = 400;
@@ -240,7 +240,7 @@ fn turns(activity: &[Activity], whole_s: f32, shortest_s: f32) -> Vec<Speech> {
 
 const SHORTEST_TURN_S: f32 = 0.5;
 const SHORTEST_PRINT_S: f32 = 0.1;
-const STILL_THE_SAME_VOICE: f32 = 0.6;
+const SAME_VOICE_ACROSS_A_CUT: f32 = 0.6;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
@@ -288,7 +288,7 @@ pub fn cut(samples: &[f32], speech: Speech) -> &[f32] {
 }
 
 fn same_voice(a: &Option<Vec<f32>>, b: &Option<Vec<f32>>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if likeness(a, b) >= STILL_THE_SAME_VOICE)
+    matches!((a, b), (Some(a), Some(b)) if likeness(a, b) >= SAME_VOICE_ACROSS_A_CUT)
 }
 
 #[cfg(test)]

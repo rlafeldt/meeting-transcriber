@@ -1,5 +1,5 @@
 use crate::Track;
-use crate::speakers::{SAME_VOICE, Spoken, average, group};
+use crate::speakers::{GROUPED_AS_ONE_VOICE, Spoken, average, group};
 use crate::store::{Line, seconds_by_name};
 use crate::voice::likeness;
 use crate::voices::Voices;
@@ -18,6 +18,7 @@ struct Entry {
     line: Line,
     print: Option<Vec<f32>>,
     given: Option<String>,
+    arrival: usize,
 }
 
 struct Person {
@@ -25,6 +26,7 @@ struct Person {
     entries: Vec<usize>,
     print: Option<Vec<f32>>,
     name: Option<String>,
+    is_me: bool,
 }
 
 pub struct Conversation {
@@ -32,6 +34,7 @@ pub struct Conversation {
     other_name: String,
     voices: Voices,
     entries: Vec<Entry>,
+    alike_to_earlier_arrivals: Vec<Vec<f32>>,
     unnamed: Vec<String>,
 }
 
@@ -42,6 +45,7 @@ impl Conversation {
             other_name: other_name.into(),
             voices,
             entries: Vec::new(),
+            alike_to_earlier_arrivals: Vec::new(),
             unnamed: Vec::new(),
         }
     }
@@ -74,18 +78,25 @@ impl Conversation {
 
     pub fn add(&mut self, line: Line, print: Option<Vec<f32>>) -> (String, Vec<Relabel>) {
         let id = line.id.clone();
+        let arrival = self.alike_to_earlier_arrivals.len();
+        let mut alike = vec![0.0; arrival];
+        for earlier in &self.entries {
+            if let (Some(theirs), Some(mine)) = (&earlier.print, &print) {
+                alike[earlier.arrival] = likeness(theirs, mine);
+            }
+        }
+        self.alike_to_earlier_arrivals.push(alike);
         let at = self.entries.partition_point(|e| e.line.start_s <= line.start_s);
-        self.entries.insert(at, Entry { line: Line { speaker: String::new(), ..line }, print, given: None });
+        self.entries.insert(at, Entry { line: Line { speaker: String::new(), ..line }, print, given: None, arrival });
         let mut changes = self.relabel();
         let mine = changes.iter().position(|change| change.id == id);
         (mine.map(|at| changes.remove(at).speaker).unwrap_or_default(), changes)
     }
 
-    pub fn rename(&mut self, from: &str, to: &str) -> Vec<Relabel> {
+    pub fn rename(&mut self, line_id: &str, to: &str) -> Vec<Relabel> {
         let to = clean_name(to);
-        if to.is_empty() {
-            return Vec::new();
-        }
+        let said_by = self.entries.iter().find(|e| e.line.id == line_id).map(|e| e.line.speaker.clone());
+        let Some(from) = said_by.filter(|_| !to.is_empty()) else { return Vec::new() };
         for entry in self.entries.iter_mut().filter(|e| e.line.speaker == from) {
             entry.given = Some(to.clone());
         }
@@ -101,32 +112,33 @@ impl Conversation {
             }
         }
         if let Some((print, seconds)) = self.my_voice_on_this_call() {
-            voices.learn(&self.my_name, &print, seconds);
+            let name = self.given_name(&self.on(Track::Mic, |_| true));
+            voices.learn(name.as_deref().unwrap_or(&self.my_name), &print, seconds);
         }
         voices
     }
 
     fn my_voice_on_this_call(&self) -> Option<(Vec<f32>, f32)> {
-        if !self.is_a_call() || self.entries.iter().any(|e| e.line.track == Track::Mic && e.given.is_some()) {
+        if !self.is_a_call() {
             return None;
         }
         let heard = self.voices_on(Track::Mic);
         let spoken: f32 = heard.iter().map(|entries| self.seconds(entries)).sum();
         let main = heard.first()?;
         let print = self.print_of(main);
-        let echo = self.voices_on(Track::System).iter().any(|other| likeness(&self.print_of(other), &print) >= SAME_VOICE);
+        let echo = self.voices_on(Track::System).iter().any(|other| likeness(&self.print_of(other), &print) >= GROUPED_AS_ONE_VOICE);
         (!echo && self.seconds(main) >= spoken * CLEARLY_ONE_VOICE).then(|| (print, self.seconds(main)))
     }
 
     fn relabel(&mut self) -> Vec<Relabel> {
         let mut people = self.people();
         people.sort_by_key(|p| p.entries[0]);
-        let others = people.iter().filter(|p| p.name.as_deref() != Some(&self.my_name)).count();
+        let others = people.iter().filter(|p| !p.is_me).count();
         let mut changes = Vec::new();
         let mut number = 0;
         self.unnamed.clear();
         for person in people {
-            if person.name.as_deref() != Some(&self.my_name) {
+            if !person.is_me {
                 number += 1;
             }
             let label = match person.name {
@@ -159,7 +171,7 @@ impl Conversation {
             }
             if track == Track::Mic && is_a_call {
                 let name = self.given_name(&everyone).unwrap_or_else(|| self.my_name.clone());
-                people.push(Person { track, entries: everyone, print: None, name: Some(name) });
+                people.push(Person { track, entries: everyone, print: None, name: Some(name), is_me: true });
                 continue;
             }
             let voices = self.voices_on(track);
@@ -170,12 +182,14 @@ impl Conversation {
                     .given_name(&entries)
                     .or_else(|| self.voices.recognise(&print).map(String::from))
                     .or_else(|| only_me.then(|| self.my_name.clone()));
-                people.push(Person { track, entries, print: Some(print), name });
+                let is_me = name.as_deref() == Some(&self.my_name);
+                people.push(Person { track, entries, print: Some(print), name, is_me });
             }
             let unprinted = self.on(track, |e| e.print.is_none());
             if !unprinted.is_empty() {
                 let name = self.given_name(&unprinted).or_else(|| (track == Track::Mic).then(|| self.my_name.clone()));
-                people.push(Person { track, entries: unprinted, print: None, name });
+                let is_me = name.as_deref() == Some(&self.my_name);
+                people.push(Person { track, entries: unprinted, print: None, name, is_me });
             }
         }
         people
@@ -193,7 +207,11 @@ impl Conversation {
     fn voices_on(&self, track: Track) -> Vec<Vec<usize>> {
         let printed = self.on(track, |e| e.print.is_some());
         let mut voices: Vec<Vec<usize>> = Vec::new();
-        for (entry, voice) in printed.iter().zip(group(&self.spoken(&printed))) {
+        let alike = |a: usize, b: usize| {
+            let (a, b) = (self.entries[printed[a]].arrival, self.entries[printed[b]].arrival);
+            self.alike_to_earlier_arrivals[a.max(b)][a.min(b)]
+        };
+        for (entry, voice) in printed.iter().zip(group(&self.spoken(&printed), &alike)) {
             voices.resize_with(voices.len().max(voice + 1), Vec::new);
             voices[voice].push(*entry);
         }
@@ -261,6 +279,11 @@ mod tests {
             self.conversation.add(line, Some(print.to_vec())).1
         }
 
+        fn rename(&mut self, from: &str, to: &str) {
+            let line = self.conversation.lines().into_iter().find(|l| l.speaker == from).unwrap().id.clone();
+            self.conversation.rename(&line, to);
+        }
+
         fn speakers(&self) -> Vec<String> {
             self.conversation.lines().into_iter().map(|l| l.speaker.clone()).collect()
         }
@@ -282,7 +305,7 @@ mod tests {
         let mut call = Call::with(Voices::default());
         call.say(Track::System, ANA, 5.0);
         call.say(Track::System, RUI, 5.0);
-        call.conversation.rename("Person 1", "  Ana: \n Lima ");
+        call.rename("Person 1", "  Ana: \n Lima ");
         call.say(Track::System, ANA, 5.0);
         assert_eq!(call.speakers(), ["Ana Lima", "Person 2", "Ana Lima"]);
         assert_eq!(call.conversation.unnamed(), ["Person 2"]);
@@ -292,7 +315,7 @@ mod tests {
     fn a_named_voice_is_recognised_on_the_next_call() {
         let mut first = Call::with(Voices::default());
         first.say(Track::System, ANA, 8.0);
-        first.conversation.rename("Other side", "Ana");
+        first.rename("Other side", "Ana");
         let mut second = Call::with(first.conversation.voices_learned());
         second.say(Track::System, ANA, 5.0);
         second.say(Track::System, RUI, 5.0);
@@ -303,8 +326,8 @@ mod tests {
     fn correcting_a_name_does_not_leave_the_first_one_behind() {
         let mut call = Call::with(Voices::default());
         call.say(Track::System, ANA, 8.0);
-        call.conversation.rename("Other side", "Anna");
-        call.conversation.rename("Anna", "Ana");
+        call.rename("Other side", "Anna");
+        call.rename("Anna", "Ana");
         assert_eq!(call.conversation.voices_learned().names(), ["Ana"]);
     }
 
@@ -317,6 +340,27 @@ mod tests {
         room.say(Track::Mic, RUI, 5.0);
         room.say(Track::Mic, ME, 5.0);
         assert_eq!(room.speakers(), ["Person 1", "Me"]);
+    }
+
+    #[test]
+    fn a_name_goes_to_whoever_said_the_line_even_after_their_label_changed() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::System, ANA, 5.0);
+        let anas_line = call.conversation.lines()[0].id.clone();
+        call.say(Track::System, RUI, 5.0);
+        call.conversation.rename(&anas_line, "Ana");
+        assert_eq!(call.speakers(), ["Ana", "Person 2"]);
+        assert!(call.conversation.rename("no such line", "Rui").is_empty());
+    }
+
+    #[test]
+    fn using_my_real_name_on_a_call_keeps_the_other_side_and_still_learns_my_voice() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::Mic, ME, 20.0);
+        call.say(Track::System, ANA, 10.0);
+        call.rename("Me", "Maria");
+        assert_eq!(call.speakers(), ["Maria", "Other side"]);
+        assert_eq!(call.conversation.voices_learned().names(), ["Maria"]);
     }
 
     #[test]

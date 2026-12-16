@@ -1,5 +1,7 @@
 use chrono::{DateTime, Local};
 use std::fmt::Write;
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -54,6 +56,7 @@ pub struct Header<'a> {
     pub duration_s: f32,
     pub status: Status,
     pub paths: &'a CallPaths,
+    pub recorded: &'a [Track],
     pub names_pending: bool,
 }
 
@@ -95,8 +98,8 @@ pub fn render(header: &Header, lines: &[&Line]) -> String {
         header.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
         clock(header.duration_s),
     );
-    for track in Track::ALL {
-        let _ = writeln!(out, "  - recordings/{}", header.paths.audio_name(track));
+    for track in header.recorded {
+        let _ = writeln!(out, "  - recordings/{}", header.paths.audio_name(*track));
     }
     let shares = talk_shares(lines);
     if shares.len() > 1 {
@@ -116,12 +119,26 @@ pub fn render(header: &Header, lines: &[&Line]) -> String {
     out
 }
 
+const ONLY_ME_DIR: u32 = 0o700;
+const ONLY_ME_FILE: u32 = 0o600;
+
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(ONLY_ME_DIR).create(dir)?;
+    std::fs::set_permissions(dir, Permissions::from_mode(ONLY_ME_DIR))
+}
+
+pub fn private_file(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new().write(true).create(true).truncate(true).mode(ONLY_ME_FILE).open(path)?;
+    file.set_permissions(Permissions::from_mode(ONLY_ME_FILE))?;
+    Ok(file)
+}
+
 pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        DirBuilder::new().recursive(true).mode(ONLY_ME_DIR).create(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
+    std::io::Write::write_all(&mut private_file(&tmp)?, text.as_bytes())?;
     std::fs::rename(&tmp, path)
 }
 
@@ -207,7 +224,14 @@ mod tests {
     #[test]
     fn transcript_has_front_matter_and_one_line_per_turn() {
         let paths = CallPaths::new(Path::new("/m"), started());
-        let header = Header { started: started(), duration_s: 75.0, status: Status::Complete, paths: &paths, names_pending: false };
+        let header = Header {
+            started: started(),
+            duration_s: 75.0,
+            status: Status::Complete,
+            paths: &paths,
+            recorded: &Track::ALL,
+            names_pending: false,
+        };
         let lines = [
             Line { id: "mic-1".into(), track: Track::Mic, start_s: 0.0, speaker: "Ana".into(), text: "Bom dia.".into(), speech_s: 3.0 },
             Line { id: "system-1".into(), track: Track::System, start_s: 61.0, speaker: "Other side".into(), text: "Good morning.".into(), speech_s: 1.0 },
@@ -222,6 +246,8 @@ mod tests {
         assert!(!text.contains(meeting_router::NAMES_PENDING));
         let unnamed = render(&Header { names_pending: true, ..header }, &lines);
         assert!(unnamed.contains(&format!("\n{}\n---\n\n[00:00]", meeting_router::NAMES_PENDING)));
+        let only_mic = render(&Header { recorded: &[Track::Mic], ..header }, &lines);
+        assert!(only_mic.contains("call.mic.wav") && !only_mic.contains("call.system.wav"));
     }
 
     #[test]
@@ -238,6 +264,20 @@ mod tests {
         assert!(!dir.join("live/empty.md").exists());
         let text = std::fs::read_to_string(dir.join("a.md")).unwrap();
         assert_eq!(text, "---\nstatus: interrupted\n---\n\n[00:00] Ana: Oi.\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_saved_can_only_be_read_by_its_owner() {
+        let dir = std::env::temp_dir().join(format!("transcriber-private-{}", std::process::id()));
+        let file = dir.join("calls/a.md");
+        write_atomic(&file, "x").unwrap();
+        write_atomic(&file, "y").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&file), mode(&dir.join("calls"))), (0o600, 0o700));
+        std::fs::set_permissions(dir.join("calls"), Permissions::from_mode(0o755)).unwrap();
+        private_dir(&dir.join("calls")).unwrap();
+        assert_eq!(mode(&dir.join("calls")), 0o700);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
