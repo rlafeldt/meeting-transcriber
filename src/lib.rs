@@ -122,10 +122,13 @@ pub fn file_into(transcript: &Path, dest_dir: &Path) -> io::Result<Filed> {
 pub const NAMES_PENDING: &str = "names: pending";
 const WAIT_FOR_NAMES: Duration = Duration::from_secs(60 * 60);
 
+pub fn front_matter_and_body(text: &str) -> (&str, &str) {
+    text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).unwrap_or(("", text))
+}
+
 fn waits_for_names(transcript: &Path) -> bool {
     let Ok(text) = fs::read_to_string(transcript) else { return false };
-    let mut lines = text.lines();
-    lines.next() == Some("---") && lines.take_while(|line| *line != "---").any(|line| line == NAMES_PENDING)
+    front_matter_and_body(&text).0.lines().any(|line| line == NAMES_PENDING)
 }
 
 fn settled_text_in(dir: &Path, settle: Duration, now: SystemTime) -> io::Result<Vec<PathBuf>> {

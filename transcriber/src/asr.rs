@@ -6,7 +6,7 @@ use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 
-use crate::{SAMPLE_RATE, Track, config::Config, language::CallLanguage};
+use crate::{RATE, SAMPLE_RATE, Track, config::Config, language::CallLanguage};
 
 const SHORTEST_INPUT: usize = (SAMPLE_RATE as usize * 11) / 10;
 const THREADS: usize = 4;
@@ -80,7 +80,7 @@ impl Transcriber {
         };
         let mut language = self.call_language.clone();
         if self.languages.len() > 1 && !(preview && language.heard_anything()) {
-            language = language.after(&self.sounds_like(audio)?, samples.len() as f32 / SAMPLE_RATE as f32);
+            language = language.after(&self.sounds_like(audio)?, samples.len() as f32 / RATE);
         }
         let chosen = self.languages[language.likeliest()].clone();
         if !preview {

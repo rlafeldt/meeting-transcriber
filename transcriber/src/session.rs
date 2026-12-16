@@ -19,9 +19,8 @@ use crate::segmenter::{Speech, Tuning, decide};
 use crate::store::{self, CallPaths, Header, Line, Status};
 use crate::voice::{Turn, TurnReader, cut};
 use crate::voices::Voices;
-use crate::{SAMPLE_RATE, Track};
+use crate::{RATE, SAMPLE_RATE, Track};
 
-const RATE: f32 = SAMPLE_RATE as f32;
 const SENTENCE_PADDING: f32 = 0.15;
 const ANALYSIS_INTERVAL: Duration = Duration::from_millis(400);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(2500);
@@ -105,10 +104,8 @@ impl Shared {
         if !text.is_empty() {
             let mut conversation = self.conversation.lock().unwrap();
             let line = Line { id: id.clone(), track: job.track, start_s, speaker: String::new(), text: text.clone(), speech_s };
-            let mut changes = conversation.add(line, turn.print);
-            if let Some(mine) = changes.iter().position(|c| c.id == id) {
-                speaker = changes.remove(mine).speaker;
-            }
+            let changes;
+            (speaker, changes) = conversation.add(line, turn.print);
             self.save_live(&conversation);
             self.announce(changes, &conversation);
         }
@@ -216,7 +213,7 @@ impl Session {
     }
 
     pub fn lines(&self) -> Vec<Line> {
-        self.shared.conversation.lock().unwrap().lines()
+        self.shared.conversation.lock().unwrap().lines().into_iter().cloned().collect()
     }
 
     pub fn known_names(&self) -> Vec<String> {
@@ -270,7 +267,7 @@ impl RecordedCall {
             transcript: self.saved_text.is_some().then(|| self.shared.paths.transcript.clone()),
             audio: self.audio.clone(),
             duration_s: self.duration_s,
-            lines: conversation.lines().len(),
+            lines: conversation.len(),
             unnamed: conversation.unnamed().to_vec(),
         }
     }
@@ -293,7 +290,7 @@ impl RecordedCall {
 
     fn save(&mut self) -> Result<(), String> {
         let conversation = self.shared.conversation.lock().unwrap();
-        if conversation.lines().is_empty() {
+        if conversation.is_empty() {
             return Ok(());
         }
         let path = &self.shared.paths.transcript;
@@ -530,10 +527,7 @@ impl TrackWorker {
         let buffered = self.pending.len() as f32 / RATE;
         let speech = self.detect();
         let decision = decide(&speech, buffered, &Tuning::default());
-        for turn in &decision.finalize {
-            self.submit(turn.start, turn.end, false);
-            self.next_id += 1;
-        }
+        self.submit_finished(&decision.finalize);
         if let Some(from) = decision.ongoing_from
             && self.last_preview.elapsed() >= PREVIEW_INTERVAL
         {
@@ -547,10 +541,7 @@ impl TrackWorker {
     fn finish_pending(&mut self) {
         let speech = self.detect();
         let everything_ended = Tuning { end_silence: 0.0, ..Tuning::default() };
-        for turn in decide(&speech, self.pending.len() as f32 / RATE, &everything_ended).finalize {
-            self.submit(turn.start, turn.end, false);
-            self.next_id += 1;
-        }
+        self.submit_finished(&decide(&speech, self.pending.len() as f32 / RATE, &everything_ended).finalize);
         self.drop_front(self.pending.len());
         self.analysed = 0;
     }
@@ -567,6 +558,13 @@ impl TrackWorker {
         match vad.segments_from_samples(params, &self.pending) {
             Ok(segments) => segments.map(|s| Speech { start: s.start / 100.0, end: s.end / 100.0 }).collect(),
             Err(_) => Vec::new(),
+        }
+    }
+
+    fn submit_finished(&mut self, sentences: &[Speech]) {
+        for sentence in sentences {
+            self.submit(sentence.start, sentence.end, false);
+            self.next_id += 1;
         }
     }
 

@@ -91,7 +91,7 @@ mod tests {
     fn speech_band_tone_keeps_its_level() {
         let out = resample_in_chunks(48_000, 16_000, &tone(48_000, 1_000.0, 1.0), 480);
         let level = rms(&out[2_000..14_000]);
-        assert!((level - 0.7071).abs() < 0.02, "{level}");
+        assert!((level - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.02, "{level}");
     }
 
     #[test]

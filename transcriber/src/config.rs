@@ -55,12 +55,16 @@ impl Config {
         };
         let mut config: Config =
             toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        config.meetings_dir = expand_home(&config.meetings_dir);
-        config.model = expand_home(&config.model);
-        config.vad_model = expand_home(&config.vad_model);
-        config.turn_model = expand_home(&config.turn_model);
-        config.voice_model = expand_home(&config.voice_model);
-        config.voices_file = expand_home(&config.voices_file);
+        for path in [
+            &mut config.meetings_dir,
+            &mut config.model,
+            &mut config.vad_model,
+            &mut config.turn_model,
+            &mut config.voice_model,
+            &mut config.voices_file,
+        ] {
+            *path = expand_home(path);
+        }
         if config.languages.is_empty() {
             config.languages = Self::default().languages;
         }

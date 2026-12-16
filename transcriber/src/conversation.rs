@@ -1,12 +1,11 @@
 use crate::Track;
-use crate::speakers::{Grouping, Spoken, average, group};
-use crate::store::Line;
+use crate::speakers::{SAME_VOICE, Spoken, average, group};
+use crate::store::{Line, seconds_by_name};
 use crate::voice::likeness;
 use crate::voices::Voices;
 
 const CALL_IF_OTHERS_SPEAK: f32 = 0.1;
 const CLEARLY_ONE_VOICE: f32 = 0.8;
-const COULD_BE_THE_SAME: f32 = 0.45;
 const LONGEST_NAME: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -47,8 +46,16 @@ impl Conversation {
         }
     }
 
-    pub fn lines(&self) -> Vec<Line> {
-        self.entries.iter().map(|e| e.line.clone()).collect()
+    pub fn lines(&self) -> Vec<&Line> {
+        self.entries.iter().map(|e| &e.line).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn unnamed(&self) -> &[String] {
@@ -65,10 +72,13 @@ impl Conversation {
         latest.map_or(default, |e| &e.line.speaker).clone()
     }
 
-    pub fn add(&mut self, line: Line, print: Option<Vec<f32>>) -> Vec<Relabel> {
+    pub fn add(&mut self, line: Line, print: Option<Vec<f32>>) -> (String, Vec<Relabel>) {
+        let id = line.id.clone();
         let at = self.entries.partition_point(|e| e.line.start_s <= line.start_s);
-        self.entries.insert(at, Entry { line, print, given: None });
-        self.relabel()
+        self.entries.insert(at, Entry { line: Line { speaker: String::new(), ..line }, print, given: None });
+        let mut changes = self.relabel();
+        let mine = changes.iter().position(|change| change.id == id);
+        (mine.map(|at| changes.remove(at).speaker).unwrap_or_default(), changes)
     }
 
     pub fn rename(&mut self, from: &str, to: &str) -> Vec<Relabel> {
@@ -104,7 +114,7 @@ impl Conversation {
         let spoken: f32 = heard.iter().map(|entries| self.seconds(entries)).sum();
         let main = heard.first()?;
         let print = self.print_of(main);
-        let echo = self.voices_on(Track::System).iter().any(|other| likeness(&self.print_of(other), &print) >= COULD_BE_THE_SAME);
+        let echo = self.voices_on(Track::System).iter().any(|other| likeness(&self.print_of(other), &print) >= SAME_VOICE);
         (!echo && self.seconds(main) >= spoken * CLEARLY_ONE_VOICE).then(|| (print, self.seconds(main)))
     }
 
@@ -183,19 +193,19 @@ impl Conversation {
     fn voices_on(&self, track: Track) -> Vec<Vec<usize>> {
         let printed = self.on(track, |e| e.print.is_some());
         let mut voices: Vec<Vec<usize>> = Vec::new();
-        for (entry, voice) in printed.iter().zip(group(&self.spoken(&printed), &Grouping::default())) {
+        for (entry, voice) in printed.iter().zip(group(&self.spoken(&printed))) {
             voices.resize_with(voices.len().max(voice + 1), Vec::new);
             voices[voice].push(*entry);
         }
         voices
     }
 
-    fn spoken(&self, entries: &[usize]) -> Vec<Spoken> {
+    fn spoken(&self, entries: &[usize]) -> Vec<Spoken<'_>> {
         entries
             .iter()
             .filter_map(|i| {
                 let entry = &self.entries[*i];
-                entry.print.clone().map(|print| Spoken { print, speech_s: entry.line.speech_s })
+                entry.print.as_deref().map(|print| Spoken { print, speech_s: entry.line.speech_s })
             })
             .collect()
     }
@@ -209,14 +219,8 @@ impl Conversation {
     }
 
     fn given_name(&self, entries: &[usize]) -> Option<String> {
-        let mut votes: Vec<(&str, f32)> = Vec::new();
-        for entry in entries.iter().map(|i| &self.entries[*i]) {
-            let Some(name) = entry.given.as_deref() else { continue };
-            match votes.iter_mut().find(|(voted, _)| *voted == name) {
-                Some((_, seconds)) => *seconds += entry.line.speech_s,
-                None => votes.push((name, entry.line.speech_s)),
-            }
-        }
+        let named = entries.iter().map(|i| &self.entries[*i]);
+        let votes = seconds_by_name(named.filter_map(|e| e.given.as_deref().map(|name| (name, e.line.speech_s))));
         votes.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name.to_string())
     }
 }
@@ -254,11 +258,11 @@ mod tests {
                 text: "x".into(),
                 speech_s,
             };
-            self.conversation.add(line, Some(print.to_vec()))
+            self.conversation.add(line, Some(print.to_vec())).1
         }
 
         fn speakers(&self) -> Vec<String> {
-            self.conversation.lines().into_iter().map(|l| l.speaker).collect()
+            self.conversation.lines().into_iter().map(|l| l.speaker.clone()).collect()
         }
     }
 
@@ -268,9 +272,9 @@ mod tests {
         call.say(Track::Mic, ME, 5.0);
         call.say(Track::System, ANA, 5.0);
         assert_eq!(call.speakers(), ["Me", "Other side"]);
-        let changes = call.say(Track::System, RUI, 5.0);
+        let earlier_lines_renamed = call.say(Track::System, RUI, 5.0);
         assert_eq!(call.speakers(), ["Me", "Person 1", "Person 2"]);
-        assert_eq!(changes.len(), 2);
+        assert_eq!(earlier_lines_renamed.len(), 1);
     }
 
     #[test]

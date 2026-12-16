@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::store::write_atomic;
-use crate::voice::{likeness, unit};
+use crate::speakers::{Spoken, average, closest};
 
 const SAME_PERSON: f32 = 0.6;
 const ENOUGH_TO_LEARN_S: f32 = 5.0;
@@ -42,12 +42,9 @@ impl Voices {
     }
 
     pub fn recognise(&self, print: &[f32]) -> Option<&str> {
-        self.known
-            .iter()
-            .map(|v| (v.name.as_str(), likeness(print, &v.print)))
+        closest(print, self.known.iter().map(|v| v.print.as_slice()))
             .filter(|(_, alike)| *alike >= SAME_PERSON)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(name, _)| name)
+            .map(|(voice, _)| self.known[voice].name.as_str())
     }
 
     pub fn learn(&mut self, name: &str, print: &[f32], speech_s: f32) {
@@ -57,8 +54,8 @@ impl Voices {
         match self.known.iter_mut().find(|v| v.name == name) {
             Some(voice) => {
                 let before = voice.speech_s.min(MOST_REMEMBERED_S);
-                let mixed: Vec<f32> = voice.print.iter().zip(print).map(|(a, b)| a * before + b * speech_s).collect();
-                voice.print = unit(&mixed);
+                let heard = [Spoken { print: &voice.print, speech_s: before }, Spoken { print, speech_s }];
+                voice.print = average(heard.iter());
                 voice.speech_s = before + speech_s;
             }
             None => self.known.push(Voice { name: name.into(), print: print.to_vec(), speech_s }),
@@ -69,6 +66,7 @@ impl Voices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::unit;
 
     #[test]
     fn a_learned_voice_is_recognised_and_a_stranger_is_not() {

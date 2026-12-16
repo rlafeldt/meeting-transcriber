@@ -183,9 +183,7 @@ fn search(calls: &[CallEntry], query: &str) -> String {
 }
 
 fn body(text: &str) -> &str {
-    text.strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .map_or(text, |(_, body)| body)
+    meeting_router::front_matter_and_body(text).1
 }
 
 fn line_time(line: &str) -> Option<u64> {

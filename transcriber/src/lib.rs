@@ -13,6 +13,7 @@ pub mod voice;
 pub mod voices;
 
 pub const SAMPLE_RATE: u32 = 16_000;
+pub const RATE: f32 = SAMPLE_RATE as f32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

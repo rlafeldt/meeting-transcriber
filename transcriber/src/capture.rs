@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -15,14 +14,14 @@ pub enum Captured {
     Failed(String),
 }
 
-pub fn spawn(track: Track, tx: Sender<Captured>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+pub fn spawn(track: Track, tx: Sender<Captured>, stop: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name(format!("capture-{}", track.file_tag()))
         .spawn(move || run(track, tx, stop))
-        .expect("capture thread")
+        .expect("capture thread");
 }
 
-pub fn replay(file: PathBuf, tx: Sender<Captured>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+pub fn replay(file: PathBuf, tx: Sender<Captured>, stop: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("replay".into())
         .spawn(move || {
@@ -30,7 +29,7 @@ pub fn replay(file: PathBuf, tx: Sender<Captured>, stop: Arc<AtomicBool>) -> Joi
                 let _ = tx.send(Captured::Failed(format!("{}: {failure}", file.display())));
             }
         })
-        .expect("replay thread")
+        .expect("replay thread");
 }
 
 pub fn wav_seconds(file: &std::path::Path) -> Result<f32, String> {
@@ -49,11 +48,7 @@ fn play_file(file: &PathBuf, tx: &Sender<Captured>, stop: &AtomicBool) -> Result
         }
     }
     .map_err(|e| e.to_string())?;
-    let channels = spec.channels as usize;
-    let mono: Vec<f32> = interleaved
-        .chunks(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect();
+    let mono = mono(&interleaved, spec.channels as usize);
     let frames_per_chunk = (spec.sample_rate / 100).max(1) as usize;
     let chunk_time = Duration::from_secs_f64(frames_per_chunk as f64 / spec.sample_rate as f64);
     let _ = tx.send(Captured::Restarted);
@@ -144,11 +139,7 @@ fn open(
         .build_input_stream(
             config.into(),
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let samples = data
-                    .chunks(channels)
-                    .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-                    .collect();
-                let _ = tx.send(Captured::Audio { samples, rate, at: Instant::now() });
+                let _ = tx.send(Captured::Audio { samples: mono(data, channels), rate, at: Instant::now() });
             },
             move |error: cpal::Error| {
                 if !matches!(error.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied) {
@@ -160,6 +151,10 @@ fn open(
         .map_err(|e| format!("could not open the audio stream: {e}"))?;
     stream.play().map_err(|e| format!("could not start the audio stream: {e}"))?;
     Ok(stream)
+}
+
+fn mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
+    interleaved.chunks(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32).collect()
 }
 
 fn pause(stop: &AtomicBool, total: Duration) {

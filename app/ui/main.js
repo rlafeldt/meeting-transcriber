@@ -6,7 +6,6 @@ const transcript = el("transcript");
 const lines = el("lines");
 const toggle = el("toggle");
 const rows = new Map();
-let startedAt = 0;
 let ticker = null;
 let summary = null;
 let following = true;
@@ -68,7 +67,7 @@ function clearProblems() {
 }
 
 function runClock(elapsed) {
-  startedAt = Date.now() - elapsed * 1000;
+  const startedAt = Date.now() - elapsed * 1000;
   const tick = () => (el("timer").textContent = clock((Date.now() - startedAt) / 1000));
   clearInterval(ticker);
   ticker = setInterval(tick, 250);
@@ -110,27 +109,26 @@ function showLine({ id, track, speaker, start_s, text, partial }) {
   }
   if (rows.has(id) && Number(rows.get(id).dataset.start) !== start_s) removeLine(id);
   const row = rows.get(id) ?? createLine(id, start_s);
-  row.dataset.speaker = speaker;
   row.classList.toggle("me", track === "mic");
   row.classList.toggle("them", track !== "mic");
   row.classList.toggle("partial", partial);
-  row.querySelector(".speaker").textContent = speaker;
   row.querySelector("time").textContent = clock(start_s);
   row.querySelector("p").textContent = text;
-  groupWithPrevious(row);
-  groupWithPrevious(row.nextElementSibling);
+  setSpeaker(row, speaker);
   describe();
   if (following && !document.querySelector(".name-field")) transcript.scrollTop = transcript.scrollHeight;
 }
 
+function setSpeaker(row, speaker) {
+  row.dataset.speaker = speaker;
+  row.querySelector(".speaker").textContent = speaker;
+  groupWithPrevious(row);
+  groupWithPrevious(row.nextElementSibling);
+}
+
 function showSpeakers({ lines: changed, unnamed: names }) {
   for (const { id, speaker } of changed) {
-    const row = rows.get(id);
-    if (!row) continue;
-    row.dataset.speaker = speaker;
-    row.querySelector(".speaker").textContent = speaker;
-    groupWithPrevious(row);
-    groupWithPrevious(row.nextElementSibling);
+    if (rows.has(id)) setSpeaker(rows.get(id), speaker);
   }
   unnamed = names;
   showUnnamed();

@@ -7,10 +7,8 @@ use ort::session::Session;
 use ort::value::Tensor;
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 
-use crate::SAMPLE_RATE;
+use crate::{RATE, SAMPLE_RATE};
 use crate::segmenter::Speech;
-
-const RATE: f32 = SAMPLE_RATE as f32;
 
 fn load(model: &Path) -> Result<Session, String> {
     static ONE_PER_PROCESS: OnceLock<Result<Environment, String>> = OnceLock::new();
@@ -142,10 +140,10 @@ impl TurnSplitter {
         Ok(Self { session: load(model)? })
     }
 
-    pub fn split(&mut self, samples: &[f32], shortest_turn_s: f32) -> Result<Vec<Speech>, String> {
+    pub fn split(&mut self, samples: &[f32]) -> Result<Vec<Speech>, String> {
         let whole = samples.len() as f32 / RATE;
         let activity = self.activity(samples)?;
-        Ok(turns(&activity, whole, shortest_turn_s))
+        Ok(turns(&activity, whole, SHORTEST_TURN_S))
     }
 
     fn activity(&mut self, samples: &[f32]) -> Result<Vec<Activity>, String> {
@@ -262,7 +260,7 @@ impl TurnReader {
 
     pub fn read(&mut self, samples: &[f32]) -> Result<Vec<Turn>, String> {
         let mut turns: Vec<Turn> = Vec::new();
-        for speech in self.splitter.split(samples, SHORTEST_TURN_S)? {
+        for speech in self.splitter.split(samples)? {
             let print = self.print(samples, speech)?;
             match turns.last_mut() {
                 Some(last) if same_voice(&last.print, &print) => {

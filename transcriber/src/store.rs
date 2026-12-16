@@ -1,4 +1,5 @@
 use chrono::{DateTime, Local};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -34,7 +35,11 @@ impl CallPaths {
     }
 
     pub fn audio(&self, track: Track) -> PathBuf {
-        self.recordings.join(format!("{}.{}.wav", self.stem, track.file_tag()))
+        self.recordings.join(self.audio_name(track))
+    }
+
+    fn audio_name(&self, track: Track) -> String {
+        format!("{}.{}.wav", self.stem, track.file_tag())
     }
 }
 
@@ -58,14 +63,19 @@ pub fn clock(seconds: f32) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
 }
 
-pub fn talk_shares(lines: &[Line]) -> Vec<(&str, u32)> {
+pub fn seconds_by_name<'a>(said: impl Iterator<Item = (&'a str, f32)>) -> Vec<(&'a str, f32)> {
     let mut seconds: Vec<(&str, f32)> = Vec::new();
-    for line in lines {
-        match seconds.iter_mut().find(|(speaker, _)| *speaker == line.speaker) {
-            Some((_, total)) => *total += line.speech_s,
-            None => seconds.push((&line.speaker, line.speech_s)),
+    for (name, speech_s) in said {
+        match seconds.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, total)) => *total += speech_s,
+            None => seconds.push((name, speech_s)),
         }
     }
+    seconds
+}
+
+pub fn talk_shares<'a>(lines: &[&'a Line]) -> Vec<(&'a str, u32)> {
+    let mut seconds = seconds_by_name(lines.iter().map(|line| (line.speaker.as_str(), line.speech_s)));
     let total: f32 = seconds.iter().map(|(_, s)| s).sum();
     if total <= 0.0 {
         return Vec::new();
@@ -74,7 +84,7 @@ pub fn talk_shares(lines: &[Line]) -> Vec<(&str, u32)> {
     seconds.into_iter().map(|(speaker, s)| (speaker, (s / total * 100.0).round() as u32)).collect()
 }
 
-pub fn render(header: &Header, lines: &[Line]) -> String {
+pub fn render(header: &Header, lines: &[&Line]) -> String {
     let status = match header.status {
         Status::Recording => "recording",
         Status::Complete => "complete",
@@ -86,13 +96,13 @@ pub fn render(header: &Header, lines: &[Line]) -> String {
         clock(header.duration_s),
     );
     for track in Track::ALL {
-        out.push_str(&format!("  - recordings/{}.{}.wav\n", header.paths.stem, track.file_tag()));
+        let _ = writeln!(out, "  - recordings/{}", header.paths.audio_name(track));
     }
     let shares = talk_shares(lines);
     if shares.len() > 1 {
         out.push_str("talk:\n");
         for (speaker, percent) in shares {
-            out.push_str(&format!("  - \"{speaker}: {percent}%\"\n"));
+            let _ = writeln!(out, "  - \"{speaker}: {percent}%\"");
         }
     }
     if header.names_pending {
@@ -101,7 +111,7 @@ pub fn render(header: &Header, lines: &[Line]) -> String {
     }
     out.push_str("---\n\n");
     for line in lines {
-        out.push_str(&format!("[{}] {}: {}\n", clock(line.start_s), line.speaker, line.text));
+        let _ = writeln!(out, "[{}] {}: {}", clock(line.start_s), line.speaker, line.text);
     }
     out
 }
@@ -126,7 +136,7 @@ pub fn recover_interrupted(meetings_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&live) else { continue };
-        if text.trim_end().ends_with("---") {
+        if meeting_router::front_matter_and_body(&text).1.trim().is_empty() {
             let _ = std::fs::remove_file(&live);
             continue;
         }
@@ -202,6 +212,7 @@ mod tests {
             Line { id: "mic-1".into(), track: Track::Mic, start_s: 0.0, speaker: "Ana".into(), text: "Bom dia.".into(), speech_s: 3.0 },
             Line { id: "system-1".into(), track: Track::System, start_s: 61.0, speaker: "Other side".into(), text: "Good morning.".into(), speech_s: 1.0 },
         ];
+        let lines: Vec<&Line> = lines.iter().collect();
         let text = render(&header, &lines);
         assert!(text.starts_with("---\ntitle: Call 2026-03-09 14:05\ndate: 2026-03-09T14:05:07"));
         assert!(text.contains("duration: 01:15\nstatus: complete\n"));
@@ -219,8 +230,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("live")).unwrap();
         std::fs::write(dir.join("live/a.md"), "---\nstatus: recording\n---\n\n[00:00] Ana: Oi.\n").unwrap();
         std::fs::write(dir.join("live/empty.md"), "---\nstatus: recording\n---\n\n").unwrap();
+        std::fs::write(dir.join("live/dashes.md"), "---\nstatus: recording\n---\n\n[00:00] Ana: ---\n").unwrap();
         let recovered = recover_interrupted(&dir);
-        assert_eq!(recovered, [dir.join("a.md")]);
+        assert_eq!(recovered.len(), 2);
+        assert!(dir.join("dashes.md").exists());
         assert!(!dir.join("live/a.md").exists());
         assert!(!dir.join("live/empty.md").exists());
         let text = std::fs::read_to_string(dir.join("a.md")).unwrap();
