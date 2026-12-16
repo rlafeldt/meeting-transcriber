@@ -26,7 +26,6 @@ struct Person {
     entries: Vec<usize>,
     print: Option<Vec<f32>>,
     name: Option<String>,
-    told: bool,
     is_me: bool,
 }
 
@@ -124,8 +123,9 @@ impl Conversation {
     pub fn voices_learned(&self) -> Voices {
         let mut voices = self.voices.clone();
         for person in self.people() {
-            if let (true, Some(name), Some(print)) = (person.told, &person.name, &person.print) {
-                voices.learn(name, print, self.seconds(&person.entries));
+            let Some(print) = &person.print else { continue };
+            if let Some(name) = self.given_name(&person.entries) {
+                voices.learn(&name, print, self.seconds(&person.entries));
             }
         }
         if let Some((print, seconds)) = self.my_voice_on_this_call() {
@@ -188,26 +188,25 @@ impl Conversation {
             }
             if track == Track::Mic && is_a_call {
                 let name = self.given_name(&everyone).unwrap_or_else(|| self.my_name.clone());
-                people.push(Person { track, entries: everyone, print: None, name: Some(name), told: false, is_me: true });
+                people.push(Person { track, entries: everyone, print: None, name: Some(name), is_me: true });
                 continue;
             }
             let voices = self.voices_on(track);
             let only_me = track == Track::Mic && voices.len() <= 1;
             for entries in voices {
                 let print = self.print_of(&entries);
-                let given = self.given_name(&entries);
-                let told = given.is_some();
-                let name = given
+                let name = self
+                    .given_name(&entries)
                     .or_else(|| self.voices.recognise(&print).map(String::from))
                     .or_else(|| only_me.then(|| self.my_name.clone()));
                 let is_me = only_me || name.as_deref() == Some(&self.my_name);
-                people.push(Person { track, entries, print: Some(print), name, told, is_me });
+                people.push(Person { track, entries, print: Some(print), name, is_me });
             }
             let unprinted = self.on(track, |e| e.print.is_none());
             if !unprinted.is_empty() {
                 let name = self.given_name(&unprinted).or_else(|| (track == Track::Mic).then(|| self.my_name.clone()));
                 let is_me = track == Track::Mic || name.as_deref() == Some(&self.my_name);
-                people.push(Person { track, entries: unprinted, print: None, name, told: false, is_me });
+                people.push(Person { track, entries: unprinted, print: None, name, is_me });
             }
         }
         self.name_the_only_other(&mut people);
@@ -223,7 +222,6 @@ impl Conversation {
             && *name != self.my_name
         {
             other.name = Some(name.clone());
-            other.told = true;
         }
     }
 
@@ -417,11 +415,27 @@ mod tests {
         let renamed = call.conversation.in_meeting(&["Ana Lima".into()], Some("Ana Lima"));
         assert_eq!(renamed, [Relabel { id: "28".into(), speaker: "Ana Lima".into() }]);
         assert!(call.conversation.unnamed().is_empty());
-        assert_eq!(call.conversation.voices_learned().names(), ["Ana Lima", "Me"]);
 
         call.say(Track::System, RUI, 5.0);
         assert_eq!(call.speakers(), ["Me", "Person 1", "Person 2"]);
-        assert!(call.conversation.voices_learned().names().iter().all(|name| name != "Ana Lima"));
+    }
+
+    #[test]
+    fn a_name_the_other_side_chose_in_the_meeting_is_never_saved_as_a_voice() {
+        let mut earlier = Call::with(Voices::default());
+        earlier.say(Track::System, ANA, 8.0);
+        earlier.rename("Other side", "Ana Lima");
+        let saved = earlier.conversation.voices_learned();
+
+        let mut call = Call::with(saved.clone());
+        call.say(Track::Mic, ME, 20.0);
+        call.say(Track::System, RUI, 8.0);
+        call.conversation.in_meeting(&["Ana Lima".into()], Some("Ana Lima"));
+        assert_eq!(call.speakers(), ["Me", "Ana Lima"]);
+        let after = call.conversation.voices_learned();
+        assert_eq!(after.names(), ["Ana Lima", "Me"]);
+        assert_eq!(after.recognise(&RUI), None);
+        assert_eq!(after.recognise(&ANA), Some("Ana Lima"));
     }
 
     #[test]
