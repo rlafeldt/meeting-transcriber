@@ -74,10 +74,16 @@ pub fn may_read(ask_once: bool) -> bool {
     unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0 }
 }
 
-pub fn of_app(bundle_id: &str, depth_inside: impl Fn(&Element) -> usize) -> Vec<Element> {
+#[derive(Debug, Default)]
+pub struct Windows {
+    pub windows: Vec<Element>,
+    pub cut_short: bool,
+}
+
+pub fn of_app(bundle_id: &str, depth_inside: impl Fn(&Element) -> usize) -> Windows {
     let running = running(bundle_id);
     if running.is_empty() || !may_read(true) {
-        return Vec::new();
+        return Windows::default();
     }
     let every_app = unsafe { CFType::wrap_under_create_rule(AXUIElementCreateSystemWide()) };
     unsafe { AXUIElementSetMessagingTimeout(every_app.as_CFTypeRef(), ANSWER_WITHIN_S) };
@@ -92,7 +98,7 @@ pub fn of_app(bundle_id: &str, depth_inside: impl Fn(&Element) -> usize) -> Vec<
             windows.push(element);
         }
     }
-    windows
+    Windows { windows, cut_short: reader.read >= MOST_ELEMENTS || Instant::now() >= reader.until }
 }
 
 fn running(bundle_id: &str) -> Vec<i32> {

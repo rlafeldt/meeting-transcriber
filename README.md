@@ -57,7 +57,7 @@ During a Zoom meeting the names on the participant tiles are offered when you na
 exactly one other person, that person is shown under their Zoom name without asking; a name you type or a voice you
 saved earlier wins. People choose their own Zoom name, so it labels that call only: a voice is remembered only under
 a name you typed. This needs Transcriber allowed under System Settings > Privacy & Security > Accessibility (macOS
-asks the first time), and Zoom in English for the one-other-person rule. Without the permission nothing else changes.
+asks the first time). It was tested with Zoom in English. Without the permission nothing else changes.
 
 ## Claude desktop
 

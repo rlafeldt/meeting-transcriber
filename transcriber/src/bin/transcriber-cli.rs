@@ -21,7 +21,11 @@ fn main() -> Result<(), String> {
             [_] => println!("{:#?}", meeting::read(&Config::load()?.my_name)),
             [_, app, depth @ ..] => {
                 let depth = depth.first().and_then(|depth| depth.parse().ok()).unwrap_or(8);
-                windows::of_app(app, |_| depth).iter().for_each(|window| print!("{}", window.outline()));
+                let read = windows::of_app(app, |_| depth);
+                read.windows.iter().for_each(|window| print!("{}", window.outline()));
+                if read.cut_short {
+                    eprintln!("The windows were too large or too slow to read whole; this is the first part.");
+                }
             }
             [] => unreachable!(),
         }

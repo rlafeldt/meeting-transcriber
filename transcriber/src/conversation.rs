@@ -421,6 +421,21 @@ mod tests {
     }
 
     #[test]
+    fn the_name_in_the_meeting_is_not_for_someone_in_my_room_and_never_my_own() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::Mic, ME, 20.0);
+        call.say(Track::System, ANA, 10.0);
+        let mut room = Call::with(call.conversation.voices_learned());
+        room.say(Track::Mic, RUI, 5.0);
+        room.say(Track::Mic, ME, 5.0);
+        room.conversation.in_meeting(&["Ana Lima".into()], Some("Ana Lima"));
+        assert_eq!(room.speakers(), ["Person 1", "Me"]);
+
+        call.conversation.in_meeting(&["Me".into()], Some("Me"));
+        assert_eq!(call.speakers(), ["Me", "Other side"]);
+    }
+
+    #[test]
     fn a_name_the_other_side_chose_in_the_meeting_is_never_saved_as_a_voice() {
         let mut earlier = Call::with(Voices::default());
         earlier.say(Track::System, ANA, 8.0);

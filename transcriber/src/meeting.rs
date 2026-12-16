@@ -8,27 +8,37 @@ const DEPTH_OF_A_MEETING_WINDOW: usize = 5;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reading {
     pub others: Vec<String>,
-    pub i_am_left_out: bool,
+    pub zoom_says_which_one_is_me: bool,
     pub people: Option<usize>,
 }
 
 pub fn read(my_name: &str) -> Option<Reading> {
     let depth = |window: &Element| if window.identifier == ZOOM_MEETING_WINDOW { DEPTH_OF_A_MEETING_WINDOW } else { 1 };
-    zoom(&windows::of_app(ZOOM, depth), my_name)
+    let read = windows::of_app(ZOOM, depth);
+    if read.cut_short {
+        return None;
+    }
+    zoom(&read.windows, my_name)
 }
 
 pub fn zoom(windows: &[Element], my_name: &str) -> Option<Reading> {
     let meeting = windows.iter().find(|window| window.identifier == ZOOM_MEETING_WINDOW)?;
     let inside = meeting.all();
-    let mut names: Vec<&str> = inside.iter().filter_map(|element| zoom_tile(element)).collect();
-    let signed_in_as = |name: &str| {
+    let mut names: Vec<&str> = Vec::new();
+    for name in inside.iter().filter_map(|element| zoom_tile(element)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let signed_in_as = |name: &&str| {
         let profile = format!("Zoom, {name}, ");
         windows.iter().flat_map(|window| &window.children).any(|element| element.description.starts_with(&profile))
     };
-    let me = names.iter().copied().find(|name| signed_in_as(name)).or_else(|| only_one_called(&names, my_name));
+    let signed_in = names.iter().copied().filter(signed_in_as).max_by_key(|name| name.len());
+    let me = signed_in.or_else(|| only_one_called(&names, my_name));
     names.retain(|name| Some(*name) != me);
     let people = inside.iter().find(|element| element.identifier == ZOOM_PARTICIPANTS_BUTTON).and_then(|button| counted(&button.description));
-    Some(Reading { others: names.into_iter().map(String::from).collect(), i_am_left_out: me.is_some(), people })
+    Some(Reading { others: names.into_iter().map(String::from).collect(), zoom_says_which_one_is_me: signed_in.is_some(), people })
 }
 
 fn zoom_tile(element: &Element) -> Option<&str> {
@@ -56,28 +66,33 @@ fn only_one_called<'a>(names: &[&'a str], my_name: &str) -> Option<&'a str> {
 }
 
 fn counted(description: &str) -> Option<usize> {
-    let count = description.rsplit(", ").next()?.strip_suffix(" participants")?;
-    count.parse().ok()
+    let words: Vec<&str> = description.split(|c: char| c.is_whitespace() || c == ',').filter(|word| !word.is_empty()).collect();
+    words.windows(2).find_map(|pair| pair[1].to_lowercase().starts_with("participa").then(|| pair[0].parse().ok()).flatten())
 }
 
 #[derive(Debug, Default)]
 pub struct Roster {
     names: Vec<String>,
-    seen_as_a_pair: bool,
+    the_other_of_a_pair: Option<String>,
     seen_as_a_group: bool,
 }
 
 impl Roster {
     pub fn saw(&mut self, reading: &Reading) -> bool {
-        let before = (self.names.len(), self.only_other().is_some());
+        let before = (self.names.len(), self.only_other().map(String::from));
         for name in &reading.others {
             if !self.names.contains(name) {
                 self.names.push(name.clone());
             }
         }
-        self.seen_as_a_group |= reading.others.len() > 1 || reading.people.is_some_and(|people| people > 2);
-        self.seen_as_a_pair |= reading.i_am_left_out && reading.others.len() == 1 && reading.people == Some(2);
-        before != (self.names.len(), self.only_other().is_some())
+        let others_for_sure = reading.zoom_says_which_one_is_me.then_some(reading.others.as_slice());
+        self.seen_as_a_group |= reading.people.is_some_and(|people| people > 2) || others_for_sure.is_some_and(|others| others.len() > 1);
+        if let (Some([other]), Some(2)) = (others_for_sure, reading.people) {
+            let someone_else = self.the_other_of_a_pair.as_ref().is_some_and(|earlier| earlier != other);
+            self.seen_as_a_group |= someone_else;
+            self.the_other_of_a_pair = Some(other.clone());
+        }
+        before != (self.names.len(), self.only_other().map(String::from))
     }
 
     pub fn names(&self) -> &[String] {
@@ -85,10 +100,7 @@ impl Roster {
     }
 
     pub fn only_other(&self) -> Option<&str> {
-        match self.names.as_slice() {
-            [only] if self.seen_as_a_pair && !self.seen_as_a_group => Some(only),
-            _ => None,
-        }
+        self.the_other_of_a_pair.as_deref().filter(|_| !self.seen_as_a_group)
     }
 }
 
@@ -121,7 +133,7 @@ mod tests {
     #[test]
     fn alone_in_a_zoom_meeting_there_is_nobody_to_name() {
         let reading = zoom(&zoom_call(&["Ana Lima"], 1, Some("Ana Lima")), "Me").unwrap();
-        assert_eq!(reading, Reading { others: Vec::new(), i_am_left_out: true, people: Some(1) });
+        assert_eq!(reading, Reading { others: Vec::new(), zoom_says_which_one_is_me: true, people: Some(1) });
         let mut roster = Roster::default();
         assert!(!roster.saw(&reading));
         assert_eq!(roster.only_other(), None);
@@ -144,19 +156,67 @@ mod tests {
     }
 
     #[test]
-    fn without_the_zoom_home_window_my_own_name_finds_my_tile() {
+    fn without_the_zoom_home_window_my_own_name_only_keeps_my_tile_out_of_the_suggestions() {
         let reading = zoom(&zoom_call(&["Rui Sá", "Ana Lima"], 2, None), "ana").unwrap();
-        assert_eq!((reading.others, reading.i_am_left_out), (names(&["Rui Sá"]), true));
+        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: false, people: Some(2) });
         let two_anas = zoom(&zoom_call(&["Ana Sá", "Ana Lima"], 2, None), "Ana").unwrap();
-        assert_eq!((two_anas.others, two_anas.i_am_left_out), (names(&["Ana Sá", "Ana Lima"]), false));
+        assert_eq!(two_anas.others, ["Ana Sá", "Ana Lima"]);
+
+        let mut roster = Roster::default();
+        roster.saw(&reading);
+        assert_eq!((roster.names(), roster.only_other()), (names(&["Rui Sá"]).as_slice(), None));
     }
 
     #[test]
-    fn nobody_is_named_for_sure_when_i_cannot_be_told_from_the_others() {
+    fn someone_whose_name_starts_like_mine_is_not_taken_for_me() {
+        let mut roster = Roster::default();
+        roster.saw(&zoom(&zoom_call(&["Ana Sá", "A. Lima"], 2, None), "Ana").unwrap());
+        assert_eq!(roster.only_other(), None);
+    }
+
+    #[test]
+    fn a_reading_that_could_not_tell_me_apart_does_not_spoil_a_later_one_that_can() {
         let mut roster = Roster::default();
         roster.saw(&zoom(&zoom_call(&["Rui Sá", "Ana Lima"], 2, None), "Me").unwrap());
-        assert_eq!(roster.names(), ["Rui Sá", "Ana Lima"]);
+        assert_eq!((roster.names(), roster.only_other()), (names(&["Rui Sá", "Ana Lima"]).as_slice(), None));
+        assert!(roster.saw(&zoom(&zoom_call(&["Rui Sá", "Ana Lima"], 2, Some("Ana Lima")), "Me").unwrap()));
+        assert_eq!(roster.only_other(), Some("Rui Sá"));
+    }
+
+    #[test]
+    fn the_other_side_is_named_only_when_zoom_counts_two_people() {
+        let mut roster = Roster::default();
+        roster.saw(&Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: true, people: None });
+        roster.saw(&Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: true, people: Some(1) });
         assert_eq!(roster.only_other(), None);
+    }
+
+    #[test]
+    fn one_person_shown_on_two_tiles_is_one_person() {
+        let reading = zoom(&zoom_call(&["Rui Sá", "Rui Sá", "Ana Lima"], 2, Some("Ana Lima")), "Me").unwrap();
+        assert_eq!(reading.others, ["Rui Sá"]);
+    }
+
+    #[test]
+    fn my_tile_is_the_longest_name_my_zoom_profile_starts_with() {
+        let reading = zoom(&zoom_call(&["Lima", "Lima, Ana"], 2, Some("Lima, Ana")), "Me").unwrap();
+        assert_eq!(reading.others, ["Lima"]);
+    }
+
+    #[test]
+    fn a_second_person_taking_the_place_of_the_first_makes_it_a_group() {
+        let mut roster = Roster::default();
+        roster.saw(&zoom(&zoom_call(&["Rui Sá", "Ana Lima"], 2, Some("Ana Lima")), "Me").unwrap());
+        assert!(roster.saw(&zoom(&zoom_call(&["Eva Reis", "Ana Lima"], 2, Some("Ana Lima")), "Me").unwrap()));
+        assert_eq!((roster.names(), roster.only_other()), (names(&["Rui Sá", "Eva Reis"]).as_slice(), None));
+    }
+
+    #[test]
+    fn the_count_is_the_number_in_front_of_the_word_for_participants() {
+        assert_eq!(counted("Open participants panel, closed, 1 participants"), Some(1));
+        assert_eq!(counted("Close participants panel, open, 12 participants"), Some(12));
+        assert_eq!(counted("Abrir painel de participantes, fechado, 2 participantes"), Some(2));
+        assert_eq!(counted("Participants"), None);
     }
 
     #[test]
