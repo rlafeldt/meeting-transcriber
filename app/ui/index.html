@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Transcriber</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body data-state="idle">
+    <div class="titlebar" data-tauri-drag-region></div>
+
+    <main id="transcript" tabindex="0" aria-label="Transcript">
+      <p id="hint" class="hint"></p>
+      <div id="lines" role="log"></div>
+      <div id="end"></div>
+    </main>
+
+    <button id="latest" class="latest" hidden>Jump to latest</button>
+
+    <div id="problems" class="problems" role="alert" hidden>
+      <div id="problem-list"></div>
+      <button id="dismiss" class="text-button">Dismiss</button>
+    </div>
+
+    <footer>
+      <div class="clock">
+        <time id="timer">00:00</time>
+        <span id="status"></span>
+      </div>
+
+      <button id="toggle" class="record" aria-label="Start recording"><span></span></button>
+
+      <div class="side">
+        <div id="levels" class="levels" aria-hidden="true">
+          <div class="level me"><span id="me-label">Me</span><i id="level-mic"></i></div>
+          <div class="level them"><span>Call</span><i id="level-system"></i></div>
+        </div>
+        <div id="saved" class="saved">
+          <button id="open-transcript" class="text-button">Open transcript</button>
+          <button id="show-files" class="text-button">Show in Finder</button>
+        </div>
+      </div>
+    </footer>
+    <script src="main.js"></script>
+  </body>
+</html>

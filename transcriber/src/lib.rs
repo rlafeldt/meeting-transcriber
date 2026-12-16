@@ -1,0 +1,35 @@
+pub mod asr;
+pub mod capture;
+pub mod config;
+pub mod mcp;
+pub mod resample;
+pub mod segmenter;
+pub mod session;
+pub mod store;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Track {
+    Mic,
+    System,
+}
+
+impl Track {
+    pub const ALL: [Track; 2] = [Track::Mic, Track::System];
+
+    pub fn index(self) -> usize {
+        match self {
+            Track::Mic => 0,
+            Track::System => 1,
+        }
+    }
+
+    pub fn file_tag(self) -> &'static str {
+        match self {
+            Track::Mic => "mic",
+            Track::System => "system",
+        }
+    }
+}

@@ -1,0 +1,115 @@
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Speech {
+    pub start: f32,
+    pub end: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning {
+    pub end_silence: f32,
+    pub keep_when_silent: f32,
+    pub partial_min_speech: f32,
+    pub longest_sentence: f32,
+    pub same_turn_gap: f32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            end_silence: 0.6,
+            keep_when_silent: 0.5,
+            partial_min_speech: 1.2,
+            longest_sentence: 20.0,
+            same_turn_gap: 0.8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Decision {
+    pub finalize: Vec<Speech>,
+    pub drop_before: f32,
+    pub ongoing_from: Option<f32>,
+}
+
+pub fn decide(speech: &[Speech], buffered: f32, tuning: &Tuning) -> Decision {
+    let Some(last) = speech.last() else {
+        return Decision {
+            drop_before: (buffered - tuning.keep_when_silent).max(0.0),
+            ..Decision::default()
+        };
+    };
+    let still_talking = buffered - last.end < tuning.end_silence
+        && buffered - last.start <= tuning.longest_sentence;
+    let finished = if still_talking { &speech[..speech.len() - 1] } else { speech };
+    let mut finalize: Vec<Speech> = Vec::new();
+    for part in finished {
+        match finalize.last_mut() {
+            Some(turn) if part.start - turn.end < tuning.same_turn_gap => turn.end = part.end,
+            _ => finalize.push(*part),
+        }
+    }
+    let ongoing_from = (still_talking && buffered - last.start >= tuning.partial_min_speech)
+        .then_some(last.start);
+    let drop_before = finalize.last().map_or(0.0, |turn| turn.end);
+    Decision { finalize, drop_before, ongoing_from }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(start: f32, end: f32) -> Speech {
+        Speech { start, end }
+    }
+
+    #[test]
+    fn silence_is_trimmed_to_a_short_tail() {
+        let d = decide(&[], 4.0, &Tuning::default());
+        assert_eq!(d, Decision { finalize: Vec::new(), drop_before: 3.5, ongoing_from: None });
+    }
+
+    #[test]
+    fn a_sentence_followed_by_a_pause_is_finalized() {
+        let d = decide(&[s(0.4, 2.0)], 2.8, &Tuning::default());
+        assert_eq!(d.finalize, [s(0.4, 2.0)]);
+        assert_eq!(d.drop_before, 2.0);
+        assert_eq!(d.ongoing_from, None);
+    }
+
+    #[test]
+    fn speech_still_running_is_not_cut() {
+        let d = decide(&[s(0.4, 2.7)], 2.8, &Tuning::default());
+        assert_eq!(d.finalize, []);
+        assert_eq!(d.drop_before, 0.0);
+        assert_eq!(d.ongoing_from, Some(0.4));
+    }
+
+    #[test]
+    fn earlier_sentences_are_finalized_while_the_last_one_continues() {
+        let d = decide(&[s(0.2, 1.5), s(2.1, 3.0), s(4.0, 6.9)], 7.0, &Tuning::default());
+        assert_eq!(d.finalize, [s(0.2, 3.0)]);
+        assert_eq!(d.drop_before, 3.0);
+        assert_eq!(d.ongoing_from, Some(4.0));
+    }
+
+    #[test]
+    fn a_sentence_that_never_pauses_is_cut_at_the_limit() {
+        let d = decide(&[s(1.0, 21.9)], 22.0, &Tuning::default());
+        assert_eq!(d.finalize, [s(1.0, 21.9)]);
+        assert_eq!(d.ongoing_from, None);
+    }
+
+    #[test]
+    fn sounds_far_apart_stay_separate_turns_with_their_own_start_times() {
+        let d = decide(&[s(1.1, 1.8), s(4.2, 9.3)], 10.0, &Tuning::default());
+        assert_eq!(d.finalize, [s(1.1, 1.8), s(4.2, 9.3)]);
+        assert_eq!(d.drop_before, 9.3);
+    }
+
+    #[test]
+    fn a_just_started_word_gets_no_preview() {
+        let d = decide(&[s(0.2, 0.9)], 1.0, &Tuning::default());
+        assert_eq!(d.ongoing_from, None);
+    }
+}
