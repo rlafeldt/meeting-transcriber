@@ -2,9 +2,10 @@
 
 Files meeting transcripts into the right notes vault.
 
+A local transcriber such as [Meeting Transcriber](https://github.com/pasrom/meeting-transcriber) or
 [Minutes](https://github.com/silverstein/minutes) records, transcribes and labels speakers, and writes each
-conversation as a Markdown file in `~/meetings`. `meeting-router` reads those files, decides which vault each one
-belongs to from its content, and copies it there. Transcripts it cannot place stay in `~/meetings`.
+conversation as a text file in its output folder. `meeting-router` reads those files, decides which vault each one
+belongs to from its content, and copies it there. Transcripts it cannot place stay where they are.
 
 ## How it decides
 
@@ -39,7 +40,8 @@ meeting-router --scan ~/meetings                # file everything that can be pl
 meeting-router ~/meetings/2026-01-01-call.md    # one transcript
 ```
 
-`--scan` reads `*.md` in the folder and in its `memos` subfolder, and skips files changed in the last 60 seconds.
+`--scan` can be given several times. It reads `*.md` and `*.txt` in each folder and in its `memos` subfolder,
+skips files changed in the last 60 seconds, and ignores folders that do not exist.
 Copies and errors are appended to `~/Library/Logs/meeting-router.log`.
 
 ## Run automatically (macOS)
@@ -51,7 +53,7 @@ Copy `launchd/local.meeting-router.plist.example` to `~/Library/LaunchAgents/loc
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.meeting-router.plist
 ```
 
-The agent scans when the meetings folder changes and every 2 minutes.
+The agent scans when one of the folders changes and every 2 minutes.
 
 ## Test
 

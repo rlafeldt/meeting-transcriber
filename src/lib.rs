@@ -119,15 +119,15 @@ pub fn file_into(transcript: &Path, dest_dir: &Path) -> io::Result<Filed> {
     }
 }
 
-fn settled_markdown_in(dir: &Path, settle: Duration, now: SystemTime) -> io::Result<Vec<PathBuf>> {
+fn settled_text_in(dir: &Path, settle: Duration, now: SystemTime) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let metadata = entry.metadata()?;
-        let is_markdown = path.extension().is_some_and(|ext| ext == "md");
+        let is_transcript = path.extension().is_some_and(|ext| ext == "md" || ext == "txt");
         let age = now.duration_since(metadata.modified()?).unwrap_or(Duration::ZERO);
-        if metadata.is_file() && is_markdown && age >= settle {
+        if metadata.is_file() && is_transcript && age >= settle {
             found.push(path);
         }
     }
@@ -135,10 +135,10 @@ fn settled_markdown_in(dir: &Path, settle: Duration, now: SystemTime) -> io::Res
 }
 
 pub fn settled_transcripts(meetings_dir: &Path, settle: Duration, now: SystemTime) -> io::Result<Vec<PathBuf>> {
-    let mut found = settled_markdown_in(meetings_dir, settle, now)?;
+    let mut found = settled_text_in(meetings_dir, settle, now)?;
     let memos = meetings_dir.join(MEMOS_SUBDIR);
     if memos.is_dir() {
-        found.extend(settled_markdown_in(&memos, settle, now)?);
+        found.extend(settled_text_in(&memos, settle, now)?);
     }
     found.sort();
     Ok(found)
@@ -251,11 +251,11 @@ mod tests {
     }
 
     #[test]
-    fn scan_takes_settled_markdown_from_meetings_and_memos_only() {
+    fn scan_takes_settled_transcripts_from_meetings_and_memos_only() {
         let root = std::env::temp_dir().join(format!("meeting-router-scan-{}", std::process::id()));
         fs::create_dir_all(root.join("memos")).unwrap();
         fs::create_dir_all(root.join("other")).unwrap();
-        for name in ["a.md", "audio.mov", "memos/b.md", "other/c.md"] {
+        for name in ["a.md", "audio.mov", "memos/b.md", "other/c.md", "plain.txt"] {
             fs::write(root.join(name), "x").unwrap();
         }
         let settle = Duration::from_secs(60);
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(settled_transcripts(&root, settle, just_written).unwrap(), Vec::<PathBuf>::new());
         assert_eq!(
             settled_transcripts(&root, settle, later).unwrap(),
-            vec![root.join("a.md"), root.join("memos/b.md")]
+            vec![root.join("a.md"), root.join("memos/b.md"), root.join("plain.txt")]
         );
 
         fs::remove_dir_all(&root).unwrap();

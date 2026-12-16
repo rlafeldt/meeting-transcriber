@@ -7,12 +7,12 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 const USAGE: &str =
-    "usage: meeting-router [--dry-run] [--rules <rules.toml>] (<transcript.md> | --scan <meetings-dir>)";
+    "usage: meeting-router [--dry-run] [--rules <rules.toml>] (<transcript> | --scan <dir> [--scan <dir>]...)";
 const SETTLE: Duration = Duration::from_secs(60);
 
 enum Target {
     Transcript(PathBuf),
-    Scan(PathBuf),
+    Scan(Vec<PathBuf>),
 }
 
 struct Args {
@@ -33,17 +33,23 @@ fn home() -> PathBuf {
 fn parse_args() -> Result<Args, String> {
     let mut dry_run = false;
     let mut rules = home().join(".config/meeting-router/rules.toml");
-    let mut target = None;
+    let mut transcript = None;
+    let mut scan_dirs = Vec::new();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
             "--rules" => rules = PathBuf::from(args.next().ok_or(USAGE)?),
-            "--scan" => target = Some(Target::Scan(PathBuf::from(args.next().ok_or(USAGE)?))),
-            _ => target = Some(Target::Transcript(PathBuf::from(arg))),
+            "--scan" => scan_dirs.push(PathBuf::from(args.next().ok_or(USAGE)?)),
+            _ => transcript = Some(PathBuf::from(arg)),
         }
     }
-    Ok(Args { dry_run, rules, target: target.ok_or(USAGE)? })
+    let target = match transcript {
+        Some(path) => Target::Transcript(path),
+        None if scan_dirs.is_empty() => return Err(USAGE.into()),
+        None => Target::Scan(scan_dirs),
+    };
+    Ok(Args { dry_run, rules, target })
 }
 
 fn describe(scores: &[VaultScore]) -> String {
@@ -103,10 +109,20 @@ fn run() -> Result<bool, String> {
             append_to_log(&outcome.message);
             Ok(true)
         }
-        Target::Scan(dir) => {
-            let transcripts = settled_transcripts(&dir, SETTLE, SystemTime::now())
-                .map_err(|e| format!("cannot scan {}: {e}", dir.display()))?;
+        Target::Scan(dirs) => {
+            let mut transcripts = Vec::new();
             let mut all_routed = true;
+            for dir in dirs.iter().filter(|dir| dir.is_dir()) {
+                match settled_transcripts(dir, SETTLE, SystemTime::now()) {
+                    Ok(found) => transcripts.extend(found),
+                    Err(error) => {
+                        let problem = format!("cannot scan {}: {error}", dir.display());
+                        eprintln!("{problem}");
+                        append_to_log(&format!("error: {problem}"));
+                        all_routed = false;
+                    }
+                }
+            }
             for path in transcripts {
                 match route(&rules, &path, args.dry_run) {
                     Ok(outcome) => {

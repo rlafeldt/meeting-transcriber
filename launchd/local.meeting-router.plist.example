@@ -9,11 +9,14 @@
         <string>/Users/you/.cargo/bin/meeting-router</string>
         <string>--scan</string>
         <string>/Users/you/meetings</string>
+        <string>--scan</string>
+        <string>/Users/you/Downloads/MeetingTranscriber/protocols</string>
     </array>
     <key>WatchPaths</key>
     <array>
         <string>/Users/you/meetings</string>
         <string>/Users/you/meetings/memos</string>
+        <string>/Users/you/Downloads/MeetingTranscriber/protocols</string>
     </array>
     <key>StartInterval</key>
     <integer>120</integer>
