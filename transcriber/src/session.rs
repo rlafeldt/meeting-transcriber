@@ -168,7 +168,8 @@ impl Session {
             let wav = store::private_file(&path)
                 .map_err(hound::Error::IoError)
                 .and_then(|file| hound::WavWriter::new(BufWriter::new(file), spec))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+                .map_err(|e| format!("{}: {e}", path.display()))
+                .inspect_err(|_| discard_recordings(&paths))?;
             recordings.push((track, wav));
         }
         let saved_voices = Voices::load(&config.voices_file);
@@ -188,7 +189,8 @@ impl Session {
         });
         let empty = shared.text(Status::Recording, 0.0, &Track::ALL, &shared.conversation.lock().unwrap());
         store::write_atomic(&shared.paths.live, &empty)
-            .map_err(|e| format!("{}: {e}", shared.paths.live.display()))?;
+            .map_err(|e| format!("{}: {e}", shared.paths.live.display()))
+            .inspect_err(|_| discard_recordings(&shared.paths))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(JobQueue::default());
@@ -357,6 +359,12 @@ fn turns_in(job: &Job, reader: Option<&mut TurnReader>, shared: &Shared) -> Vec<
         shared.notice(e);
         vec![whole]
     })
+}
+
+fn discard_recordings(paths: &CallPaths) {
+    for track in Track::ALL {
+        let _ = std::fs::remove_file(paths.audio(track));
+    }
 }
 
 fn keep_if_recorded(wav: &Path) -> bool {

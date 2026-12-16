@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use transcriber::asr::LazyEngine;
 use transcriber::config::Config;
@@ -66,7 +66,7 @@ fn open_last_call(recorder: tauri::State<Recorder>, reveal: bool) -> Result<(), 
 
 #[tauri::command]
 fn rename_speaker(recorder: tauri::State<Recorder>, line: String, to: String) -> Result<(), String> {
-    let Ok(_not_saving) = recorder.saving.try_lock() else { return Err(STILL_SAVING.into()) };
+    let _not_saving = not_saving(&recorder)?;
     if let Some(session) = recorder.session.lock().unwrap().as_ref() {
         session.rename(&line, &to);
         return Ok(());
@@ -84,9 +84,17 @@ fn known_names(recorder: tauri::State<Recorder>) -> Vec<String> {
 
 const STILL_SAVING: &str = "The call that just ended is still being saved. Try again in a moment.";
 
+fn not_saving(recorder: &Recorder) -> Result<MutexGuard<'_, ()>, String> {
+    match recorder.saving.try_lock() {
+        Ok(free) => Ok(free),
+        Err(TryLockError::Poisoned(after_a_failed_save)) => Ok(after_a_failed_save.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(STILL_SAVING.into()),
+    }
+}
+
 fn start_recording(handle: &AppHandle) -> Result<(), String> {
     let recorder = handle.state::<Recorder>();
-    let Ok(_not_saving) = recorder.saving.try_lock() else { return Err(STILL_SAVING.into()) };
+    let _not_saving = not_saving(&recorder)?;
     let mut session = recorder.session.lock().unwrap();
     if session.is_some() {
         return Ok(());
@@ -114,7 +122,7 @@ fn input_from_environment() -> Input {
 
 fn stop_recording(handle: &AppHandle) -> Result<Option<Summary>, String> {
     let recorder = handle.state::<Recorder>();
-    let _saving = recorder.saving.lock().unwrap();
+    let _saving = recorder.saving.lock().unwrap_or_else(PoisonError::into_inner);
     let session = recorder.session.lock().unwrap().take();
     let Some(call) = session.map(Session::stop).transpose()? else { return Ok(None) };
     let summary = call.summary();

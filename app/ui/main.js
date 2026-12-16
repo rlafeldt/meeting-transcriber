@@ -203,8 +203,9 @@ async function editName(row) {
   };
   field.addEventListener("blur", () => close(true, false));
   field.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") close(true, true);
-    if (event.key === "Escape") close(false, true);
+    if (event.key !== "Enter" && event.key !== "Escape") return;
+    event.preventDefault();
+    close(event.key === "Enter", true);
   });
 }
 

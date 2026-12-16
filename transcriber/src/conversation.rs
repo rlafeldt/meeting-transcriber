@@ -182,13 +182,13 @@ impl Conversation {
                     .given_name(&entries)
                     .or_else(|| self.voices.recognise(&print).map(String::from))
                     .or_else(|| only_me.then(|| self.my_name.clone()));
-                let is_me = name.as_deref() == Some(&self.my_name);
+                let is_me = only_me || name.as_deref() == Some(&self.my_name);
                 people.push(Person { track, entries, print: Some(print), name, is_me });
             }
             let unprinted = self.on(track, |e| e.print.is_none());
             if !unprinted.is_empty() {
                 let name = self.given_name(&unprinted).or_else(|| (track == Track::Mic).then(|| self.my_name.clone()));
-                let is_me = name.as_deref() == Some(&self.my_name);
+                let is_me = track == Track::Mic || name.as_deref() == Some(&self.my_name);
                 people.push(Person { track, entries: unprinted, print: None, name, is_me });
             }
         }
@@ -361,6 +361,12 @@ mod tests {
         call.rename("Me", "Maria");
         assert_eq!(call.speakers(), ["Maria", "Other side"]);
         assert_eq!(call.conversation.voices_learned().names(), ["Maria"]);
+
+        let mut room = Call::with(Voices::default());
+        room.say(Track::Mic, ME, 60.0);
+        room.say(Track::System, ANA, 2.0);
+        room.rename("Me", "Maria");
+        assert_eq!(room.speakers(), ["Maria", "Other side"]);
     }
 
     #[test]
