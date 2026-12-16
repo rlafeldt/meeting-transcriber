@@ -6,6 +6,10 @@ cargo build --release -p transcriber --bin transcriber-mcp
 bundle=../target/release/bundle/macos/Transcriber.app
 cp ../target/release/transcriber-mcp "$bundle/Contents/MacOS/"
 ./sign.sh "$bundle"
+if ls "$HOME"/meetings/live/*.md >/dev/null 2>&1; then
+  echo "A call is being recorded, so the app was not replaced. Run this again after the call." >&2
+  exit 1
+fi
 osascript -e 'tell application id "local.transcriber" to quit' 2>/dev/null || true
 sleep 1
 rm -rf /Applications/Transcriber.app

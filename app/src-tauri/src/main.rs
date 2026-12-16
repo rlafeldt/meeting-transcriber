@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use transcriber::asr::LazyEngine;
 use transcriber::config::Config;
-use transcriber::session::{Input, Session, Sink, Summary};
+use transcriber::session::{Input, RecordedCall, Session, Sink, Summary};
 use transcriber::store::{self, Line};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -13,6 +13,7 @@ struct Recorder {
     config: Config,
     engine: Arc<LazyEngine>,
     session: Mutex<Option<Session>>,
+    last_call: Mutex<Option<RecordedCall>>,
     problems: Mutex<Vec<String>>,
 }
 
@@ -60,6 +61,23 @@ fn open_file(path: String, reveal: bool) -> Result<(), String> {
     command.arg(path).status().map(|_| ()).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn rename_speaker(recorder: tauri::State<Recorder>, from: String, to: String) -> Result<(), String> {
+    if let Some(session) = recorder.session.lock().unwrap().as_ref() {
+        session.rename(&from, &to);
+        return Ok(());
+    }
+    recorder.last_call.lock().unwrap().as_mut().map_or(Ok(()), |call| call.rename(&from, &to))
+}
+
+#[tauri::command]
+fn known_names(recorder: tauri::State<Recorder>) -> Vec<String> {
+    if let Some(session) = recorder.session.lock().unwrap().as_ref() {
+        return session.known_names();
+    }
+    recorder.last_call.lock().unwrap().as_ref().map(RecordedCall::known_names).unwrap_or_default()
+}
+
 fn start_recording(handle: &AppHandle) -> Result<(), String> {
     let recorder = handle.state::<Recorder>();
     let mut session = recorder.session.lock().unwrap();
@@ -88,8 +106,12 @@ fn input_from_environment() -> Input {
 }
 
 fn stop_recording(handle: &AppHandle) -> Result<Option<Summary>, String> {
-    let session = handle.state::<Recorder>().session.lock().unwrap().take();
-    session.map(Session::stop).transpose()
+    let recorder = handle.state::<Recorder>();
+    let session = recorder.session.lock().unwrap().take();
+    let Some(call) = session.map(Session::stop).transpose()? else { return Ok(None) };
+    let summary = call.summary();
+    *recorder.last_call.lock().unwrap() = Some(call);
+    Ok(Some(summary))
 }
 
 /// whisper.cpp aborts when its Metal device is destroyed at exit while a model is still loaded:
@@ -133,9 +155,10 @@ fn main() {
             config,
             engine: engine.clone(),
             session: Mutex::new(None),
+            last_call: Mutex::new(None),
             problems: Mutex::new(problems),
         })
-        .invoke_handler(tauri::generate_handler![snapshot, start, stop, open_file])
+        .invoke_handler(tauri::generate_handler![snapshot, start, stop, open_file, rename_speaker, known_names])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();

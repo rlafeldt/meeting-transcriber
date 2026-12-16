@@ -1,11 +1,15 @@
 pub mod asr;
 pub mod capture;
 pub mod config;
+pub mod conversation;
 pub mod mcp;
 pub mod resample;
 pub mod segmenter;
 pub mod session;
+pub mod speakers;
 pub mod store;
+pub mod voice;
+pub mod voices;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 

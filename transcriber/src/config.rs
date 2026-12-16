@@ -10,12 +10,16 @@ pub struct Config {
     pub meetings_dir: PathBuf,
     pub model: PathBuf,
     pub vad_model: PathBuf,
+    pub turn_model: PathBuf,
+    pub voice_model: PathBuf,
+    pub voices_file: PathBuf,
     pub shortcut: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let models = home().join("Library/Application Support/Transcriber/models");
+        let support = home().join("Library/Application Support/Transcriber");
+        let models = support.join("models");
         Self {
             my_name: "Me".into(),
             other_name: "Other side".into(),
@@ -23,6 +27,9 @@ impl Default for Config {
             meetings_dir: home().join("meetings"),
             model: models.join("ggml-large-v3.bin"),
             vad_model: models.join("ggml-silero-v6.2.0.bin"),
+            turn_model: models.join("segmentation-3.0.onnx"),
+            voice_model: models.join("wespeaker_en_voxceleb_CAM++.onnx"),
+            voices_file: support.join("voices.json"),
             shortcut: "Ctrl+Alt+R".into(),
         }
     }
@@ -51,6 +58,9 @@ impl Config {
         config.meetings_dir = expand_home(&config.meetings_dir);
         config.model = expand_home(&config.model);
         config.vad_model = expand_home(&config.vad_model);
+        config.turn_model = expand_home(&config.turn_model);
+        config.voice_model = expand_home(&config.voice_model);
+        config.voices_file = expand_home(&config.voices_file);
         if config.languages.is_empty() {
             config.languages = Self::default().languages;
         }

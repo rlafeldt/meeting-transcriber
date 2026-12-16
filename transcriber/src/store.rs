@@ -6,6 +6,8 @@ use crate::Track;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Line {
+    pub id: String,
+    pub track: Track,
     pub start_s: f32,
     pub speaker: String,
     pub text: String,
@@ -47,6 +49,7 @@ pub struct Header<'a> {
     pub duration_s: f32,
     pub status: Status,
     pub paths: &'a CallPaths,
+    pub names_pending: bool,
 }
 
 pub fn clock(seconds: f32) -> String {
@@ -92,6 +95,10 @@ pub fn render(header: &Header, lines: &[Line]) -> String {
             out.push_str(&format!("  - \"{speaker}: {percent}%\"\n"));
         }
     }
+    if header.names_pending {
+        out.push_str(meeting_router::NAMES_PENDING);
+        out.push('\n');
+    }
     out.push_str("---\n\n");
     for line in lines {
         out.push_str(&format!("[{}] {}: {}\n", clock(line.start_s), line.speaker, line.text));
@@ -103,7 +110,7 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("md.tmp");
+    let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
 }
@@ -190,10 +197,10 @@ mod tests {
     #[test]
     fn transcript_has_front_matter_and_one_line_per_turn() {
         let paths = CallPaths::new(Path::new("/m"), started());
-        let header = Header { started: started(), duration_s: 75.0, status: Status::Complete, paths: &paths };
+        let header = Header { started: started(), duration_s: 75.0, status: Status::Complete, paths: &paths, names_pending: false };
         let lines = [
-            Line { start_s: 0.0, speaker: "Ana".into(), text: "Bom dia.".into(), speech_s: 3.0 },
-            Line { start_s: 61.0, speaker: "Other side".into(), text: "Good morning.".into(), speech_s: 1.0 },
+            Line { id: "mic-1".into(), track: Track::Mic, start_s: 0.0, speaker: "Ana".into(), text: "Bom dia.".into(), speech_s: 3.0 },
+            Line { id: "system-1".into(), track: Track::System, start_s: 61.0, speaker: "Other side".into(), text: "Good morning.".into(), speech_s: 1.0 },
         ];
         let text = render(&header, &lines);
         assert!(text.starts_with("---\ntitle: Call 2026-03-09 14:05\ndate: 2026-03-09T14:05:07"));
@@ -201,6 +208,9 @@ mod tests {
         assert!(text.contains("  - recordings/2026-03-09-140507-call.mic.wav\n"));
         assert!(text.contains("talk:\n  - \"Ana: 75%\"\n  - \"Other side: 25%\"\n"));
         assert!(text.ends_with("---\n\n[00:00] Ana: Bom dia.\n[01:01] Other side: Good morning.\n"));
+        assert!(!text.contains(meeting_router::NAMES_PENDING));
+        let unnamed = render(&Header { names_pending: true, ..header }, &lines);
+        assert!(unnamed.contains(&format!("\n{}\n---\n\n[00:00]", meeting_router::NAMES_PENDING)));
     }
 
     #[test]

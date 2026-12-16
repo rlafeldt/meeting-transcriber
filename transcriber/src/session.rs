@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams, WhisperVadParams};
 
-use crate::asr::{Heard, Job, JobQueue, LazyEngine, fits_in};
+use crate::asr::{Job, JobQueue, LazyEngine, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
+use crate::conversation::{Conversation, Relabel};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
 use crate::store::{self, CallPaths, Header, Line, Status};
+use crate::voice::{Turn, TurnReader, cut};
+use crate::voices::Voices;
 use crate::{SAMPLE_RATE, Track};
 
 const RATE: f32 = SAMPLE_RATE as f32;
@@ -30,6 +33,7 @@ const SOUND_CHECK_AFTER: Duration = Duration::from_secs(4);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Line { id: String, track: Track, speaker: String, start_s: f32, text: String, partial: bool },
+    Speakers { lines: Vec<Relabel>, unnamed: Vec<String> },
     Level { track: Track, level: f32 },
     Notice { message: String },
 }
@@ -42,6 +46,7 @@ pub struct Summary {
     pub audio: Vec<PathBuf>,
     pub duration_s: f32,
     pub lines: usize,
+    pub unnamed: Vec<String>,
 }
 
 struct Shared {
@@ -49,39 +54,81 @@ struct Shared {
     paths: CallPaths,
     started: DateTime<Local>,
     t0: Instant,
-    lines: Mutex<Vec<Line>>,
+    conversation: Mutex<Conversation>,
+    voices_readable: bool,
     sink: Sink,
 }
 
 impl Shared {
-    fn speaker(&self, track: Track) -> &str {
-        match track {
-            Track::Mic => &self.config.my_name,
-            Track::System => &self.config.other_name,
-        }
-    }
-
     fn notice(&self, message: String) {
         (self.sink)(Event::Notice { message });
     }
 
-    fn text(&self, status: Status, lines: &[Line]) -> String {
+    fn text(&self, status: Status, duration_s: f32, conversation: &Conversation) -> String {
         let header = Header {
             started: self.started,
-            duration_s: self.t0.elapsed().as_secs_f32(),
+            duration_s,
             status,
             paths: &self.paths,
+            names_pending: status == Status::Complete && !conversation.unnamed().is_empty(),
         };
-        store::render(&header, lines)
+        store::render(&header, &conversation.lines())
     }
 
-    fn add_line(&self, line: Line) {
-        let mut lines = self.lines.lock().unwrap();
-        let at = lines.partition_point(|l| l.start_s <= line.start_s);
-        lines.insert(at, line);
-        if let Err(e) = store::write_atomic(&self.paths.live, &self.text(Status::Recording, &lines)) {
+    fn save_live(&self, conversation: &Conversation) {
+        let text = self.text(Status::Recording, self.t0.elapsed().as_secs_f32(), conversation);
+        if let Err(e) = store::write_atomic(&self.paths.live, &text) {
             self.notice(format!("could not save the live transcript: {e}"));
         }
+    }
+
+    fn announce(&self, lines: Vec<Relabel>, conversation: &Conversation) {
+        (self.sink)(Event::Speakers { lines, unnamed: conversation.unnamed().to_vec() });
+    }
+
+    fn show_preview(&self, job: &Job, text: String) {
+        let speaker = self.conversation.lock().unwrap().latest_speaker(job.track);
+        (self.sink)(Event::Line {
+            id: line_id(job, 0),
+            track: job.track,
+            speaker,
+            start_s: job.start_s,
+            text,
+            partial: true,
+        });
+    }
+
+    fn show_turn(&self, job: &Job, n: usize, turn: Turn, speech_s: f32, text: String) {
+        let id = line_id(job, n);
+        let start_s = job.start_s + turn.speech.start;
+        let mut speaker = String::new();
+        if !text.is_empty() {
+            let mut conversation = self.conversation.lock().unwrap();
+            let line = Line { id: id.clone(), track: job.track, start_s, speaker: String::new(), text: text.clone(), speech_s };
+            let mut changes = conversation.add(line, turn.print);
+            if let Some(mine) = changes.iter().position(|c| c.id == id) {
+                speaker = changes.remove(mine).speaker;
+            }
+            self.save_live(&conversation);
+            self.announce(changes, &conversation);
+        }
+        (self.sink)(Event::Line { id, track: job.track, speaker, start_s, text, partial: false });
+    }
+
+    fn remember_voices(&self, conversation: &Conversation) {
+        if !self.voices_readable {
+            return;
+        }
+        if let Err(e) = conversation.voices_learned().save(&self.config.voices_file) {
+            self.notice(format!("could not save the voices: {e}"));
+        }
+    }
+}
+
+fn line_id(job: &Job, turn: usize) -> String {
+    match turn {
+        0 => format!("{}-{}", job.track.file_tag(), job.id),
+        _ => format!("{}-{}-{turn}", job.track.file_tag(), job.id),
     }
 }
 
@@ -110,15 +157,23 @@ impl Session {
         let paths = CallPaths::new(&config.meetings_dir, started);
         std::fs::create_dir_all(&paths.recordings)
             .map_err(|e| format!("{}: {e}", paths.recordings.display()))?;
+        let saved_voices = Voices::load(&config.voices_file);
+        let voices_readable = saved_voices.is_ok();
+        if let Err(e) = &saved_voices {
+            sink(Event::Notice { message: format!("Saved voices could not be read, so nobody is recognised on this call: {e}") });
+        }
+        let conversation = Conversation::new(&config.my_name, &config.other_name, saved_voices.unwrap_or_default());
         let shared = Arc::new(Shared {
             config,
             paths,
             started,
             t0: Instant::now(),
-            lines: Mutex::new(Vec::new()),
+            conversation: Mutex::new(conversation),
+            voices_readable,
             sink,
         });
-        store::write_atomic(&shared.paths.live, &shared.text(Status::Recording, &[]))
+        let empty = shared.text(Status::Recording, 0.0, &shared.conversation.lock().unwrap());
+        store::write_atomic(&shared.paths.live, &empty)
             .map_err(|e| format!("{}: {e}", shared.paths.live.display()))?;
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -161,38 +216,32 @@ impl Session {
     }
 
     pub fn lines(&self) -> Vec<Line> {
-        self.shared.lines.lock().unwrap().clone()
+        self.shared.conversation.lock().unwrap().lines()
+    }
+
+    pub fn known_names(&self) -> Vec<String> {
+        self.shared.conversation.lock().unwrap().known_names()
+    }
+
+    pub fn rename(&self, from: &str, to: &str) {
+        let mut conversation = self.shared.conversation.lock().unwrap();
+        let changes = conversation.rename(from, to);
+        self.shared.save_live(&conversation);
+        self.shared.announce(changes, &conversation);
     }
 
     pub fn elapsed_s(&self) -> f32 {
         self.shared.t0.elapsed().as_secs_f32()
     }
 
-    pub fn stop(mut self) -> Result<Summary, String> {
+    pub fn stop(mut self) -> Result<RecordedCall, String> {
         let duration_s = self.elapsed_s();
         self.wind_down();
-        let lines = self.shared.lines.lock().unwrap().clone();
-        let paths = &self.shared.paths;
-        let transcript = if lines.is_empty() {
-            None
-        } else {
-            let header = Header {
-                started: self.shared.started,
-                duration_s,
-                status: Status::Complete,
-                paths,
-            };
-            store::write_atomic(&paths.transcript, &store::render(&header, &lines))
-                .map_err(|e| format!("{}: {e}", paths.transcript.display()))?;
-            Some(paths.transcript.clone())
-        };
-        let _ = std::fs::remove_file(&paths.live);
-        Ok(Summary {
-            transcript,
-            audio: Track::ALL.iter().map(|t| paths.audio(*t)).filter(|p| keep_if_recorded(p)).collect(),
-            duration_s,
-            lines: lines.len(),
-        })
+        let audio = Track::ALL.iter().map(|t| self.shared.paths.audio(*t)).filter(|p| keep_if_recorded(p)).collect();
+        let mut call = RecordedCall { shared: self.shared.clone(), duration_s, audio, saved_text: None };
+        call.save()?;
+        let _ = std::fs::remove_file(&self.shared.paths.live);
+        Ok(call)
     }
 
     fn wind_down(&mut self) {
@@ -204,6 +253,55 @@ impl Session {
         if let Some(thread) = self.transcribing.take() {
             let _ = thread.join();
         }
+    }
+}
+
+pub struct RecordedCall {
+    shared: Arc<Shared>,
+    duration_s: f32,
+    audio: Vec<PathBuf>,
+    saved_text: Option<String>,
+}
+
+impl RecordedCall {
+    pub fn summary(&self) -> Summary {
+        let conversation = self.shared.conversation.lock().unwrap();
+        Summary {
+            transcript: self.saved_text.is_some().then(|| self.shared.paths.transcript.clone()),
+            audio: self.audio.clone(),
+            duration_s: self.duration_s,
+            lines: conversation.lines().len(),
+            unnamed: conversation.unnamed().to_vec(),
+        }
+    }
+
+    pub fn known_names(&self) -> Vec<String> {
+        self.shared.conversation.lock().unwrap().known_names()
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let on_disk = std::fs::read_to_string(&self.shared.paths.transcript).ok();
+        if on_disk != self.saved_text {
+            return Err("The transcript file was changed or moved, so the name was not saved there. Edit the file directly.".into());
+        }
+        let shared = self.shared.clone();
+        let changes = shared.conversation.lock().unwrap().rename(from, to);
+        self.save()?;
+        shared.announce(changes, &shared.conversation.lock().unwrap());
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        let conversation = self.shared.conversation.lock().unwrap();
+        if conversation.lines().is_empty() {
+            return Ok(());
+        }
+        let path = &self.shared.paths.transcript;
+        let text = self.shared.text(Status::Complete, self.duration_s, &conversation);
+        store::write_atomic(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.saved_text = Some(text);
+        self.shared.remember_voices(&conversation);
+        Ok(())
     }
 }
 
@@ -221,39 +319,43 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
             None
         }
     };
+    let mut reader = TurnReader::load(&shared.config.turn_model, &shared.config.voice_model)
+        .map_err(|e| shared.notice(format!("Speakers are not told apart: {e}")))
+        .ok();
     let mut language: [Option<String>; 2] = [None, None];
     while let Some(job) = queue.next() {
         let Some(transcriber) = transcriber.as_mut() else { continue };
-        let track_language = language[job.track.index()].as_deref();
-        let heard = match transcriber.hear(&job.samples, track_language, job.partial) {
-            Ok(heard) if fits_in(&heard.text, job.speech_s) => heard,
-            Ok(heard) => Heard { text: String::new(), ..heard },
-            Err(e) => {
-                shared.notice(e);
-                continue;
+        let mut hear = |samples: &[f32], speech_s: f32| {
+            let heard = transcriber.hear(samples, language[job.track.index()].as_deref(), job.partial)?;
+            if !job.partial {
+                language[job.track.index()] = Some(heard.language);
             }
+            Ok(if fits_in(&heard.text, speech_s) { heard.text } else { String::new() })
         };
-        let speaker = shared.speaker(job.track).to_string();
-        if !job.partial {
-            language[job.track.index()] = Some(heard.language);
-            if !heard.text.is_empty() {
-                shared.add_line(Line {
-                    start_s: job.start_s,
-                    speaker: speaker.clone(),
-                    text: heard.text.clone(),
-                    speech_s: job.speech_s,
-                });
+        if job.partial {
+            match hear(&job.samples, job.speech_s) {
+                Ok(text) => shared.show_preview(&job, text),
+                Err(e) => shared.notice(e),
+            }
+            continue;
+        }
+        for (n, turn) in turns_in(&job, reader.as_mut(), &shared).into_iter().enumerate() {
+            let speech_s = (turn.speech.end - turn.speech.start).min(job.speech_s);
+            match hear(cut(&job.samples, turn.speech), speech_s) {
+                Ok(text) => shared.show_turn(&job, n, turn, speech_s, text),
+                Err(e) => shared.notice(e),
             }
         }
-        (shared.sink)(Event::Line {
-            id: format!("{}-{}", job.track.file_tag(), job.id),
-            track: job.track,
-            speaker,
-            start_s: job.start_s,
-            text: heard.text,
-            partial: job.partial,
-        });
     }
+}
+
+fn turns_in(job: &Job, reader: Option<&mut TurnReader>, shared: &Shared) -> Vec<Turn> {
+    let whole = Turn { speech: Speech { start: 0.0, end: job.samples.len() as f32 / RATE }, print: None };
+    let Some(reader) = reader else { return vec![whole] };
+    reader.read(&job.samples).unwrap_or_else(|e| {
+        shared.notice(e);
+        vec![whole]
+    })
 }
 
 fn keep_if_recorded(wav: &Path) -> bool {
@@ -506,5 +608,70 @@ mod tests {
         assert!(sound_problem(Track::Mic, true, false).unwrap().contains("silence"));
         assert!(sound_problem(Track::Mic, false, false).unwrap().contains("Allow"));
         assert!(sound_problem(Track::System, false, false).unwrap().contains("Allow"));
+    }
+
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn recorded_call(folder: &Folder) -> RecordedCall {
+        let config = Config {
+            my_name: "Me".into(),
+            meetings_dir: folder.0.clone(),
+            voices_file: folder.0.join("voices.json"),
+            ..Config::default()
+        };
+        let mut conversation = Conversation::new("Me", "Other side", Voices::default());
+        let line = Line {
+            id: "system-1".into(),
+            track: Track::System,
+            start_s: 1.0,
+            speaker: String::new(),
+            text: "Bom dia.".into(),
+            speech_s: 9.0,
+        };
+        conversation.add(line, Some(vec![1.0, 0.0]));
+        let started = Local::now();
+        let shared = Shared {
+            paths: CallPaths::new(&config.meetings_dir, started),
+            config,
+            started,
+            t0: Instant::now(),
+            conversation: Mutex::new(conversation),
+            voices_readable: true,
+            sink: Arc::new(|_| {}),
+        };
+        let mut call = RecordedCall { shared: Arc::new(shared), duration_s: 10.0, audio: Vec::new(), saved_text: None };
+        call.save().unwrap();
+        call
+    }
+
+    fn folder(tag: &str) -> Folder {
+        Folder(std::env::temp_dir().join(format!("transcriber-session-{tag}-{}", std::process::id())))
+    }
+
+    #[test]
+    fn naming_the_last_speaker_updates_the_file_and_remembers_the_voice() {
+        let folder = folder("name");
+        let mut call = recorded_call(&folder);
+        let saved = |call: &RecordedCall| std::fs::read_to_string(&call.shared.paths.transcript).unwrap();
+        assert!(saved(&call).contains("names: pending"));
+        call.rename("Other side", "Ana").unwrap();
+        assert!(saved(&call).contains("] Ana: Bom dia."));
+        assert!(!saved(&call).contains("names: pending"));
+        assert_eq!(Voices::load(&folder.0.join("voices.json")).unwrap().names(), ["Ana"]);
+    }
+
+    #[test]
+    fn naming_never_overwrites_a_transcript_edited_by_hand() {
+        let folder = folder("edited");
+        let mut call = recorded_call(&folder);
+        std::fs::write(&call.shared.paths.transcript, "my notes").unwrap();
+        assert!(call.rename("Other side", "Ana").is_err());
+        assert_eq!(std::fs::read_to_string(&call.shared.paths.transcript).unwrap(), "my notes");
     }
 }

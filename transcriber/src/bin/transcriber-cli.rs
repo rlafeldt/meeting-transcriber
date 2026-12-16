@@ -34,7 +34,7 @@ fn main() -> Result<(), String> {
             let _ = std::io::stdin().read_line(&mut String::new());
         }
     }
-    let summary = session.stop()?;
+    let summary = session.stop()?.summary();
     println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
     Ok(())
 }

@@ -6,6 +6,8 @@ Speech recognition runs locally (Whisper large-v3 on the GPU). Written in Rust, 
 - A global shortcut opens the window and starts recording.
 - The microphone and the Mac's sound output are recorded as separate tracks, so you and the other side are never mixed
   up. Use headphones: on speakers, the microphone also hears the other side.
+- People on the other side are told apart by voice. Click a name in the transcript to change it; the name applies to
+  everything that person said and is recognised on later calls. Your own voice is learned from your calls.
 - The language is chosen per sentence among the ones you list (Portuguese and English by default).
 - Claude desktop can read the call in progress and search past calls through the bundled MCP server.
 
@@ -20,6 +22,8 @@ mkdir -p ~/Library/Application\ Support/Transcriber/models
 cd ~/Library/Application\ Support/Transcriber/models
 curl -LO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin
 curl -LO https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin
+curl -LO https://github.com/thewh1teagle/pyannote-rs/releases/download/v0.1.0/segmentation-3.0.onnx
+curl -LO https://github.com/thewh1teagle/pyannote-rs/releases/download/v0.1.0/wespeaker_en_voxceleb_CAM++.onnx
 cd - && ./app/install.sh
 ```
 
@@ -36,6 +40,18 @@ shortcut = "Ctrl+Alt+R"
 meetings_dir = "~/meetings"
 ```
 
+## Speakers
+
+Speech is cut where the speaker changes, each piece gets a voice print, and pieces that sound alike are grouped. The
+grouping is redone after every sentence, so an early mistake can correct itself while the call goes on.
+
+Measured on public recordings with known speakers, 97.5% of single-speaker time goes to the right person in six
+four-person meetings (AMI) and 95.7% in 43 debate and interview clips (VoxConverse). Very short replies and people
+talking at once are the usual mistakes.
+
+Voice prints of the people you name, and your own, are kept in
+`~/Library/Application Support/Transcriber/voices.json` on this Mac. Delete the file to forget them.
+
 ## Claude desktop
 
 Add to `~/Library/Application Support/Claude/claude_desktop_config.json` and restart Claude:
@@ -48,7 +64,7 @@ Then ask about "my current call". The text Claude reads is sent to Anthropic lik
 
 ## Code
 
-- `transcriber/`: capture, speech detection, Whisper, storage, MCP server
+- `transcriber/`: capture, speech detection, Whisper, speakers, storage, MCP server
 - `app/`: the window
 - `src/`: `meeting-router`, below
 
@@ -76,7 +92,8 @@ runner-up. Otherwise it is left in place.
 A vault entry without `dest` still competes in the scoring but files nothing. Use it for a kind of conversation
 that shares vocabulary with a real vault and should stay out of it.
 
-A file already present in the vault is never overwritten.
+A file already present in the vault is never overwritten. For that reason a Transcriber call whose speakers still need
+names waits: it is filed a minute after the last one is named, or an hour after the call.
 
 ### Setup
 

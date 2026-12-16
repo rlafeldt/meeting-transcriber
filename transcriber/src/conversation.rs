@@ -1,0 +1,334 @@
+use crate::Track;
+use crate::speakers::{Grouping, Spoken, average, group};
+use crate::store::Line;
+use crate::voice::likeness;
+use crate::voices::Voices;
+
+const CALL_IF_OTHERS_SPEAK: f32 = 0.1;
+const CLEARLY_ONE_VOICE: f32 = 0.8;
+const COULD_BE_THE_SAME: f32 = 0.45;
+const LONGEST_NAME: usize = 60;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Relabel {
+    pub id: String,
+    pub speaker: String,
+}
+
+struct Entry {
+    line: Line,
+    print: Option<Vec<f32>>,
+    given: Option<String>,
+}
+
+struct Person {
+    track: Track,
+    entries: Vec<usize>,
+    print: Option<Vec<f32>>,
+    name: Option<String>,
+}
+
+pub struct Conversation {
+    my_name: String,
+    other_name: String,
+    voices: Voices,
+    entries: Vec<Entry>,
+    unnamed: Vec<String>,
+}
+
+impl Conversation {
+    pub fn new(my_name: &str, other_name: &str, voices: Voices) -> Self {
+        Self {
+            my_name: my_name.into(),
+            other_name: other_name.into(),
+            voices,
+            entries: Vec::new(),
+            unnamed: Vec::new(),
+        }
+    }
+
+    pub fn lines(&self) -> Vec<Line> {
+        self.entries.iter().map(|e| e.line.clone()).collect()
+    }
+
+    pub fn unnamed(&self) -> &[String] {
+        &self.unnamed
+    }
+
+    pub fn known_names(&self) -> Vec<String> {
+        self.voices.names()
+    }
+
+    pub fn latest_speaker(&self, track: Track) -> String {
+        let default = if track == Track::Mic { &self.my_name } else { &self.other_name };
+        let latest = self.entries.iter().rev().find(|e| e.line.track == track);
+        latest.map_or(default, |e| &e.line.speaker).clone()
+    }
+
+    pub fn add(&mut self, line: Line, print: Option<Vec<f32>>) -> Vec<Relabel> {
+        let at = self.entries.partition_point(|e| e.line.start_s <= line.start_s);
+        self.entries.insert(at, Entry { line, print, given: None });
+        self.relabel()
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Vec<Relabel> {
+        let to = clean_name(to);
+        if to.is_empty() {
+            return Vec::new();
+        }
+        for entry in self.entries.iter_mut().filter(|e| e.line.speaker == from) {
+            entry.given = Some(to.clone());
+        }
+        self.relabel()
+    }
+
+    pub fn voices_learned(&self) -> Voices {
+        let mut voices = self.voices.clone();
+        for person in self.people() {
+            let Some(print) = &person.print else { continue };
+            if let Some(name) = self.given_name(&person.entries) {
+                voices.learn(&name, print, self.seconds(&person.entries));
+            }
+        }
+        if let Some((print, seconds)) = self.my_voice_on_this_call() {
+            voices.learn(&self.my_name, &print, seconds);
+        }
+        voices
+    }
+
+    fn my_voice_on_this_call(&self) -> Option<(Vec<f32>, f32)> {
+        if !self.is_a_call() || self.entries.iter().any(|e| e.line.track == Track::Mic && e.given.is_some()) {
+            return None;
+        }
+        let heard = self.voices_on(Track::Mic);
+        let spoken: f32 = heard.iter().map(|entries| self.seconds(entries)).sum();
+        let main = heard.first()?;
+        let print = self.print_of(main);
+        let echo = self.voices_on(Track::System).iter().any(|other| likeness(&self.print_of(other), &print) >= COULD_BE_THE_SAME);
+        (!echo && self.seconds(main) >= spoken * CLEARLY_ONE_VOICE).then(|| (print, self.seconds(main)))
+    }
+
+    fn relabel(&mut self) -> Vec<Relabel> {
+        let mut people = self.people();
+        people.sort_by_key(|p| p.entries[0]);
+        let others = people.iter().filter(|p| p.name.as_deref() != Some(&self.my_name)).count();
+        let mut changes = Vec::new();
+        let mut number = 0;
+        self.unnamed.clear();
+        for person in people {
+            if person.name.as_deref() != Some(&self.my_name) {
+                number += 1;
+            }
+            let label = match person.name {
+                Some(name) => name,
+                None => {
+                    let alone = others == 1 && person.track == Track::System;
+                    let label = if alone { self.other_name.clone() } else { format!("Person {number}") };
+                    self.unnamed.push(label.clone());
+                    label
+                }
+            };
+            for i in person.entries {
+                let line = &mut self.entries[i].line;
+                if line.speaker != label {
+                    line.speaker = label.clone();
+                    changes.push(Relabel { id: line.id.clone(), speaker: label.clone() });
+                }
+            }
+        }
+        changes
+    }
+
+    fn people(&self) -> Vec<Person> {
+        let is_a_call = self.is_a_call();
+        let mut people = Vec::new();
+        for track in Track::ALL {
+            let everyone = self.on(track, |_| true);
+            if everyone.is_empty() {
+                continue;
+            }
+            if track == Track::Mic && is_a_call {
+                let name = self.given_name(&everyone).unwrap_or_else(|| self.my_name.clone());
+                people.push(Person { track, entries: everyone, print: None, name: Some(name) });
+                continue;
+            }
+            let voices = self.voices_on(track);
+            let only_me = track == Track::Mic && voices.len() <= 1;
+            for entries in voices {
+                let print = self.print_of(&entries);
+                let name = self
+                    .given_name(&entries)
+                    .or_else(|| self.voices.recognise(&print).map(String::from))
+                    .or_else(|| only_me.then(|| self.my_name.clone()));
+                people.push(Person { track, entries, print: Some(print), name });
+            }
+            let unprinted = self.on(track, |e| e.print.is_none());
+            if !unprinted.is_empty() {
+                let name = self.given_name(&unprinted).or_else(|| (track == Track::Mic).then(|| self.my_name.clone()));
+                people.push(Person { track, entries: unprinted, print: None, name });
+            }
+        }
+        people
+    }
+
+    fn is_a_call(&self) -> bool {
+        let others = self.seconds(&self.on(Track::System, |_| true));
+        others > 0.0 && others >= CALL_IF_OTHERS_SPEAK * self.entries.iter().map(|e| e.line.speech_s).sum::<f32>()
+    }
+
+    fn on(&self, track: Track, wanted: impl Fn(&Entry) -> bool) -> Vec<usize> {
+        (0..self.entries.len()).filter(|i| self.entries[*i].line.track == track && wanted(&self.entries[*i])).collect()
+    }
+
+    fn voices_on(&self, track: Track) -> Vec<Vec<usize>> {
+        let printed = self.on(track, |e| e.print.is_some());
+        let mut voices: Vec<Vec<usize>> = Vec::new();
+        for (entry, voice) in printed.iter().zip(group(&self.spoken(&printed), &Grouping::default())) {
+            voices.resize_with(voices.len().max(voice + 1), Vec::new);
+            voices[voice].push(*entry);
+        }
+        voices
+    }
+
+    fn spoken(&self, entries: &[usize]) -> Vec<Spoken> {
+        entries
+            .iter()
+            .filter_map(|i| {
+                let entry = &self.entries[*i];
+                entry.print.clone().map(|print| Spoken { print, speech_s: entry.line.speech_s })
+            })
+            .collect()
+    }
+
+    fn print_of(&self, entries: &[usize]) -> Vec<f32> {
+        average(self.spoken(entries).iter())
+    }
+
+    fn seconds(&self, entries: &[usize]) -> f32 {
+        entries.iter().map(|i| self.entries[*i].line.speech_s).sum()
+    }
+
+    fn given_name(&self, entries: &[usize]) -> Option<String> {
+        let mut votes: Vec<(&str, f32)> = Vec::new();
+        for entry in entries.iter().map(|i| &self.entries[*i]) {
+            let Some(name) = entry.given.as_deref() else { continue };
+            match votes.iter_mut().find(|(voted, _)| *voted == name) {
+                Some((_, seconds)) => *seconds += entry.line.speech_s,
+                None => votes.push((name, entry.line.speech_s)),
+            }
+        }
+        votes.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name.to_string())
+    }
+}
+
+fn clean_name(name: &str) -> String {
+    let plain: String = name.chars().map(|c| if c.is_control() || "\":<>\\[]".contains(c) { ' ' } else { c }).collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(LONGEST_NAME).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANA: [f32; 3] = [1.0, 0.0, 0.0];
+    const RUI: [f32; 3] = [0.0, 1.0, 0.0];
+    const ME: [f32; 3] = [0.0, 0.0, 1.0];
+
+    struct Call {
+        conversation: Conversation,
+        at: f32,
+    }
+
+    impl Call {
+        fn with(voices: Voices) -> Self {
+            Self { conversation: Conversation::new("Me", "Other side", voices), at: 0.0 }
+        }
+
+        fn say(&mut self, track: Track, print: [f32; 3], speech_s: f32) -> Vec<Relabel> {
+            self.at += speech_s;
+            let line = Line {
+                id: format!("{}", self.at),
+                track,
+                start_s: self.at,
+                speaker: String::new(),
+                text: "x".into(),
+                speech_s,
+            };
+            self.conversation.add(line, Some(print.to_vec()))
+        }
+
+        fn speakers(&self) -> Vec<String> {
+            self.conversation.lines().into_iter().map(|l| l.speaker).collect()
+        }
+    }
+
+    #[test]
+    fn one_other_voice_is_the_other_side_until_a_second_one_speaks() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::Mic, ME, 5.0);
+        call.say(Track::System, ANA, 5.0);
+        assert_eq!(call.speakers(), ["Me", "Other side"]);
+        let changes = call.say(Track::System, RUI, 5.0);
+        assert_eq!(call.speakers(), ["Me", "Person 1", "Person 2"]);
+        assert_eq!(changes.len(), 2);
+    }
+
+    #[test]
+    fn naming_one_person_renames_past_and_future_lines_and_keeps_other_numbers() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::System, ANA, 5.0);
+        call.say(Track::System, RUI, 5.0);
+        call.conversation.rename("Person 1", "  Ana: \n Lima ");
+        call.say(Track::System, ANA, 5.0);
+        assert_eq!(call.speakers(), ["Ana Lima", "Person 2", "Ana Lima"]);
+        assert_eq!(call.conversation.unnamed(), ["Person 2"]);
+    }
+
+    #[test]
+    fn a_named_voice_is_recognised_on_the_next_call() {
+        let mut first = Call::with(Voices::default());
+        first.say(Track::System, ANA, 8.0);
+        first.conversation.rename("Other side", "Ana");
+        let mut second = Call::with(first.conversation.voices_learned());
+        second.say(Track::System, ANA, 5.0);
+        second.say(Track::System, RUI, 5.0);
+        assert_eq!(second.speakers(), ["Ana", "Person 2"]);
+    }
+
+    #[test]
+    fn correcting_a_name_does_not_leave_the_first_one_behind() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::System, ANA, 8.0);
+        call.conversation.rename("Other side", "Anna");
+        call.conversation.rename("Anna", "Ana");
+        assert_eq!(call.conversation.voices_learned().names(), ["Ana"]);
+    }
+
+    #[test]
+    fn my_voice_is_learned_on_calls_and_picked_out_in_a_room() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::Mic, ME, 20.0);
+        call.say(Track::System, ANA, 10.0);
+        let mut room = Call::with(call.conversation.voices_learned());
+        room.say(Track::Mic, RUI, 5.0);
+        room.say(Track::Mic, ME, 5.0);
+        assert_eq!(room.speakers(), ["Person 1", "Me"]);
+    }
+
+    #[test]
+    fn an_echo_of_the_other_side_is_not_learned_as_my_voice() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::Mic, ANA, 20.0);
+        call.say(Track::System, ANA, 20.0);
+        assert!(call.conversation.voices_learned().names().is_empty());
+    }
+
+    #[test]
+    fn a_notification_sound_does_not_turn_a_room_into_a_call() {
+        let mut room = Call::with(Voices::default());
+        room.say(Track::Mic, ANA, 30.0);
+        room.say(Track::Mic, RUI, 30.0);
+        room.say(Track::System, ME, 1.0);
+        assert_eq!(room.speakers()[..2], ["Person 1", "Person 2"]);
+    }
+}

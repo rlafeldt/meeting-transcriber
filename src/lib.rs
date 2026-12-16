@@ -119,6 +119,15 @@ pub fn file_into(transcript: &Path, dest_dir: &Path) -> io::Result<Filed> {
     }
 }
 
+pub const NAMES_PENDING: &str = "names: pending";
+const WAIT_FOR_NAMES: Duration = Duration::from_secs(60 * 60);
+
+fn waits_for_names(transcript: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(transcript) else { return false };
+    let mut lines = text.lines();
+    lines.next() == Some("---") && lines.take_while(|line| *line != "---").any(|line| line == NAMES_PENDING)
+}
+
 fn settled_text_in(dir: &Path, settle: Duration, now: SystemTime) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -127,7 +136,7 @@ fn settled_text_in(dir: &Path, settle: Duration, now: SystemTime) -> io::Result<
         let metadata = entry.metadata()?;
         let is_transcript = path.extension().is_some_and(|ext| ext == "md" || ext == "txt");
         let age = now.duration_since(metadata.modified()?).unwrap_or(Duration::ZERO);
-        if metadata.is_file() && is_transcript && age >= settle {
+        if metadata.is_file() && is_transcript && age >= settle && (age >= WAIT_FOR_NAMES || !waits_for_names(&path)) {
             found.push(path);
         }
     }
@@ -267,6 +276,23 @@ mod tests {
             settled_transcripts(&root, settle, later).unwrap(),
             vec![root.join("a.md"), root.join("memos/b.md"), root.join("plain.txt")]
         );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_call_whose_speakers_are_still_unnamed_is_filed_after_an_hour() {
+        let root = std::env::temp_dir().join(format!("meeting-router-names-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("call.md"), format!("---\ntitle: Call\n{NAMES_PENDING}\n---\n\n[00:00] Person 1: Oi.\n")).unwrap();
+        fs::write(root.join("talk.md"), format!("---\ntitle: Call\n---\n\n{NAMES_PENDING}\n")).unwrap();
+        let settle = Duration::from_secs(60);
+        let after = |minutes: u64| {
+            settled_transcripts(&root, settle, SystemTime::now() + Duration::from_secs(minutes * 60)).unwrap()
+        };
+
+        assert_eq!(after(5), vec![root.join("talk.md")]);
+        assert_eq!(after(61), vec![root.join("call.md"), root.join("talk.md")]);
 
         fs::remove_dir_all(&root).unwrap();
     }

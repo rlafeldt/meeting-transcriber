@@ -12,6 +12,7 @@ let summary = null;
 let following = true;
 let idleHint = "";
 let modelReady = false;
+let unnamed = [];
 
 const clock = (seconds) => {
   const total = Math.max(0, Math.floor(seconds));
@@ -29,6 +30,7 @@ function setState(state) {
   toggle.disabled = state === "saving";
   toggle.setAttribute("aria-label", state === "recording" ? "Stop recording" : "Start recording");
   toggle.title = state === "recording" ? "Stop" : "Record";
+  showUnnamed();
   describe();
 }
 
@@ -90,7 +92,8 @@ function removeLine(id) {
 function createLine(id, start) {
   const row = document.createElement("div");
   row.className = "line";
-  row.innerHTML = '<span class="speaker"></span><time></time><p></p>';
+  row.innerHTML = '<button class="speaker" title="Rename"></button><time></time><p></p>';
+  row.querySelector(".speaker").addEventListener("click", () => editName(row));
   row.dataset.start = start;
   rows.set(id, row);
   let next = null;
@@ -117,7 +120,78 @@ function showLine({ id, track, speaker, start_s, text, partial }) {
   groupWithPrevious(row);
   groupWithPrevious(row.nextElementSibling);
   describe();
-  if (following) transcript.scrollTop = transcript.scrollHeight;
+  if (following && !document.querySelector(".name-field")) transcript.scrollTop = transcript.scrollHeight;
+}
+
+function showSpeakers({ lines: changed, unnamed: names }) {
+  for (const { id, speaker } of changed) {
+    const row = rows.get(id);
+    if (!row) continue;
+    row.dataset.speaker = speaker;
+    row.querySelector(".speaker").textContent = speaker;
+    groupWithPrevious(row);
+    groupWithPrevious(row.nextElementSibling);
+  }
+  unnamed = names;
+  showUnnamed();
+}
+
+function showUnnamed() {
+  el("naming").hidden = document.body.dataset.state !== "saved" || unnamed.length === 0;
+  el("unnamed").replaceChildren(
+    ...unnamed.map((name) => {
+      const button = document.createElement("button");
+      button.className = "text-button";
+      button.textContent = name;
+      button.addEventListener("click", () => editName(clearestRow(name)));
+      return button;
+    }),
+  );
+}
+
+function clearestRow(name) {
+  const said = (row) => row.querySelector("p").textContent.length;
+  const theirs = [...lines.children].filter((row) => row.dataset.speaker === name);
+  return theirs.reduce((best, row) => (said(row) > said(best) ? row : best), theirs[0]);
+}
+
+async function editName(row) {
+  if (!row || row.classList.contains("partial") || row.querySelector(".name-field")) return;
+  const names = await invoke("known_names");
+  el("known-names").replaceChildren(...names.map((name) => new Option(name, name)));
+  const from = row.dataset.speaker;
+  const field = document.createElement("input");
+  field.className = "name-field";
+  field.setAttribute("list", "known-names");
+  field.setAttribute("aria-label", `Name for ${from}`);
+  field.placeholder = from;
+  field.value = unnamed.includes(from) ? "" : from;
+  field.spellcheck = false;
+  row.classList.add("naming-row");
+  row.prepend(field);
+  row.scrollIntoView({ block: "center" });
+  field.focus({ preventScroll: true });
+  field.select();
+
+  let open = true;
+  const close = async (save) => {
+    if (!open) return;
+    open = false;
+    const to = field.value.trim();
+    field.remove();
+    row.classList.remove("naming-row");
+    if (!save || !to || to === from) return;
+    try {
+      await invoke("rename_speaker", { from, to });
+    } catch (error) {
+      problem(String(error));
+    }
+  };
+  field.addEventListener("blur", () => close(true));
+  field.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") close(true);
+    if (event.key === "Escape") close(false);
+  });
 }
 
 function showLevel({ track, level }) {
@@ -137,15 +211,18 @@ async function start() {
 }
 
 async function stop() {
+  const wasFollowing = following;
   setState("saving");
   clearInterval(ticker);
   try {
     summary = await invoke("stop");
     [...rows].filter(([, row]) => row.classList.contains("partial")).forEach(([id]) => removeLine(id));
+    unnamed = summary?.unnamed ?? [];
     if (summary) el("timer").textContent = clock(summary.duration_s);
     el("open-transcript").hidden = !summary?.transcript;
     el("show-files").hidden = !summary?.transcript && !recordedAudio();
     setState(summary ? "saved" : "idle");
+    if (wasFollowing) transcript.scrollTop = transcript.scrollHeight;
   } catch (error) {
     problem(`The transcript was not saved: ${error}`);
     setState("idle");
@@ -171,6 +248,7 @@ listen("started", () => {
   lines.replaceChildren();
   clearProblems();
   summary = null;
+  unnamed = [];
   runClock(0);
   setState("recording");
 });
@@ -181,6 +259,7 @@ listen("model-ready", () => {
 listen("problem", ({ payload }) => problem(payload));
 listen("session", ({ payload }) => {
   if (payload.type === "line") showLine(payload);
+  else if (payload.type === "speakers") showSpeakers(payload);
   else if (payload.type === "level") showLevel(payload);
   else if (payload.type === "notice") problem(payload.message);
 });
@@ -194,9 +273,7 @@ listen("session", ({ payload }) => {
   if (now.recording) {
     runClock(now.elapsed_s);
     setState("recording");
-    now.lines.forEach((line, n) =>
-      showLine({ ...line, id: `restored-${n}`, track: line.speaker === now.my_name ? "mic" : "system", partial: false }),
-    );
+    now.lines.forEach((line) => showLine({ ...line, partial: false }));
   } else if (document.body.dataset.state === "idle") {
     setState("idle");
   }
