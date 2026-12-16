@@ -322,15 +322,11 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
     let mut reader = TurnReader::load(&shared.config.turn_model, &shared.config.voice_model)
         .map_err(|e| shared.notice(format!("Speakers are not told apart: {e}")))
         .ok();
-    let mut language: [Option<String>; 2] = [None, None];
     while let Some(job) = queue.next() {
         let Some(transcriber) = transcriber.as_mut() else { continue };
         let mut hear = |samples: &[f32], speech_s: f32| {
-            let heard = transcriber.hear(samples, language[job.track.index()].as_deref(), job.partial)?;
-            if !job.partial {
-                language[job.track.index()] = Some(heard.language);
-            }
-            Ok(if fits_in(&heard.text, speech_s) { heard.text } else { String::new() })
+            let text = transcriber.hear(samples, job.partial)?;
+            Ok::<_, String>(if fits_in(&text, speech_s) { text } else { String::new() })
         };
         if job.partial {
             match hear(&job.samples, job.speech_s) {

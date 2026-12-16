@@ -1,0 +1,97 @@
+const STAYS_THE_SAME: f32 = 0.9;
+const USUAL_LANGUAGE: f32 = 0.9;
+const DOUBT: f32 = 0.03;
+const ENOUGH_TO_JUDGE_S: f32 = 1.5;
+
+#[derive(Debug, Clone)]
+pub struct CallLanguage {
+    belief: Vec<f32>,
+    heard_anything: bool,
+}
+
+impl CallLanguage {
+    pub fn new(languages: usize) -> Self {
+        let others = (1.0 - USUAL_LANGUAGE) / languages.saturating_sub(1).max(1) as f32;
+        let mut belief = vec![others; languages];
+        if let Some(usual) = belief.first_mut() {
+            *usual = USUAL_LANGUAGE;
+        }
+        Self { belief, heard_anything: false }
+    }
+
+    pub fn heard_anything(&self) -> bool {
+        self.heard_anything
+    }
+
+    pub fn likeliest(&self) -> usize {
+        (0..self.belief.len()).max_by(|a, b| self.belief[*a].total_cmp(&self.belief[*b])).unwrap_or(0)
+    }
+
+    pub fn after(&self, sounds_like: &[f32], speech_s: f32) -> Self {
+        let others = self.belief.len().saturating_sub(1).max(1) as f32;
+        let weight = (speech_s / ENOUGH_TO_JUDGE_S).min(1.0);
+        let mut belief: Vec<f32> = self
+            .belief
+            .iter()
+            .zip(sounds_like)
+            .map(|(b, score)| {
+                let before = b * STAYS_THE_SAME + (1.0 - b) * (1.0 - STAYS_THE_SAME) / others;
+                before * (score + DOUBT).powf(weight)
+            })
+            .collect();
+        let total: f32 = belief.iter().sum::<f32>().max(f32::EPSILON);
+        belief.iter_mut().for_each(|b| *b /= total);
+        Self { belief, heard_anything: true }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PT: usize = 0;
+    const EN: usize = 1;
+
+    fn languages(sentences: &[(f32, f32, f32)]) -> Vec<usize> {
+        let mut call = CallLanguage::new(2);
+        sentences
+            .iter()
+            .map(|(speech_s, pt, en)| {
+                call = call.after(&[*pt, *en], *speech_s);
+                call.likeliest()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_unclear_replies_in_a_portuguese_call_stay_portuguese() {
+        let scores_from_a_real_call = [
+            (1.5, 0.200, 0.390),
+            (1.6, 0.006, 0.012),
+            (1.3, 0.824, 0.040),
+            (1.3, 0.917, 0.051),
+            (1.1, 0.122, 0.184),
+            (3.6, 0.668, 0.014),
+            (3.4, 0.873, 0.048),
+            (2.1, 0.111, 0.114),
+            (0.9, 0.772, 0.008),
+        ];
+        assert_eq!(languages(&scores_from_a_real_call), [PT; 9]);
+    }
+
+    #[test]
+    fn a_clear_sentence_in_the_other_language_switches_at_once_and_back() {
+        let sentences = [(4.0, 0.98, 0.01), (4.0, 0.98, 0.01), (4.0, 0.01, 0.97), (4.0, 0.97, 0.01)];
+        assert_eq!(languages(&sentences), [PT, PT, EN, PT]);
+    }
+
+    #[test]
+    fn an_english_call_is_english_from_the_first_clear_sentence() {
+        assert_eq!(languages(&[(2.0, 0.01, 0.95), (0.8, 0.2, 0.2)]), [EN, EN]);
+    }
+
+    #[test]
+    fn one_configured_language_is_always_used() {
+        assert_eq!(CallLanguage::new(1).after(&[0.0], 0.2).likeliest(), 0);
+    }
+}

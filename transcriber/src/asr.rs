@@ -6,11 +6,10 @@ use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 
-use crate::{SAMPLE_RATE, Track, config::Config};
+use crate::{SAMPLE_RATE, Track, config::Config, language::CallLanguage};
 
 const SHORTEST_INPUT: usize = (SAMPLE_RATE as usize * 11) / 10;
 const THREADS: usize = 4;
-const LANGUAGE_NEEDS_SAMPLES: usize = (SAMPLE_RATE as usize * 3) / 2;
 const INVENTED_ON_SILENCE: f32 = 0.6;
 const MOST_CHARS_PER_SECOND: f32 = 30.0;
 const CHARS_FOR_A_BLIP: f32 = 20.0;
@@ -36,7 +35,11 @@ impl Engine {
 
     pub fn transcriber(&self, config: &Config) -> Result<Transcriber, String> {
         let state = self.ctx.create_state().map_err(|e| format!("speech model state: {e}"))?;
-        Ok(Transcriber { state, languages: config.languages.clone() })
+        Ok(Transcriber {
+            state,
+            languages: config.languages.clone(),
+            call_language: CallLanguage::new(config.languages.len()),
+        })
     }
 }
 
@@ -59,24 +62,14 @@ impl LazyEngine {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Heard {
-    pub text: String,
-    pub language: String,
-}
-
 pub struct Transcriber {
     state: WhisperState,
     languages: Vec<String>,
+    call_language: CallLanguage,
 }
 
 impl Transcriber {
-    pub fn hear(
-        &mut self,
-        samples: &[f32],
-        track_language: Option<&str>,
-        preview: bool,
-    ) -> Result<Heard, String> {
+    pub fn hear(&mut self, samples: &[f32], preview: bool) -> Result<String, String> {
         let mut padded;
         let audio = if samples.len() < SHORTEST_INPUT {
             padded = samples.to_vec();
@@ -85,35 +78,30 @@ impl Transcriber {
         } else {
             samples
         };
-        let too_short_to_identify = samples.len() < LANGUAGE_NEEDS_SAMPLES;
-        let language = match (self.languages.as_slice(), track_language) {
-            ([only], _) => only.clone(),
-            (_, Some(known)) if preview || too_short_to_identify => known.to_string(),
-            _ => self.identify(audio)?,
-        };
-        self.run(audio, &language)
+        let mut language = self.call_language.clone();
+        if self.languages.len() > 1 && !(preview && language.heard_anything()) {
+            language = language.after(&self.sounds_like(audio)?, samples.len() as f32 / SAMPLE_RATE as f32);
+        }
+        let chosen = self.languages[language.likeliest()].clone();
+        if !preview {
+            self.call_language = language;
+        }
+        self.run(audio, &chosen)
     }
 
-    fn identify(&mut self, audio: &[f32]) -> Result<String, String> {
-        self.state
+    fn sounds_like(&mut self, audio: &[f32]) -> Result<Vec<f32>, String> {
+        let (_, likelihood) = self
+            .state
             .pcm_to_mel(audio, THREADS)
             .and_then(|_| self.state.lang_detect(0, THREADS))
-            .map(|(_, likelihood)| {
-                let score = |language: &String| {
-                    whisper_rs::get_lang_id(language)
-                        .and_then(|id| likelihood.get(id as usize).copied())
-                        .unwrap_or(0.0)
-                };
-                self.languages
-                    .iter()
-                    .max_by(|a, b| score(a).total_cmp(&score(b)))
-                    .cloned()
-                    .unwrap_or_else(|| "auto".into())
-            })
-            .map_err(|e| format!("language identification failed: {e}"))
+            .map_err(|e| format!("language identification failed: {e}"))?;
+        let score = |language: &String| {
+            whisper_rs::get_lang_id(language).and_then(|id| likelihood.get(id as usize).copied()).unwrap_or(0.0)
+        };
+        Ok(self.languages.iter().map(score).collect())
     }
 
-    fn run(&mut self, audio: &[f32], language: &str) -> Result<Heard, String> {
+    fn run(&mut self, audio: &[f32], language: &str) -> Result<String, String> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_language(Some(language));
         params.set_no_context(true);
@@ -131,7 +119,7 @@ impl Transcriber {
             }
             text.push_str(&segment.to_str_lossy().map_err(|e| format!("transcription text: {e}"))?);
         }
-        Ok(Heard { text: text.trim().to_string(), language: language.to_string() })
+        Ok(text.trim().to_string())
     }
 }
 

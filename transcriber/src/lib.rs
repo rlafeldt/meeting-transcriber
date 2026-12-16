@@ -2,6 +2,7 @@ pub mod asr;
 pub mod capture;
 pub mod config;
 pub mod conversation;
+pub mod language;
 pub mod mcp;
 pub mod resample;
 pub mod segmenter;
