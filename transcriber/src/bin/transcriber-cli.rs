@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use transcriber::asr::LazyEngine;
 use transcriber::config::Config;
-use transcriber::capture;
+use transcriber::{capture, meeting, windows};
 use transcriber::session::{Event, Input, Session, Sink};
 use transcriber::store::clock;
 
@@ -11,6 +11,20 @@ fn main() -> Result<(), String> {
     if args == ["--calls-in-progress"] {
         let calls = transcriber::store::list_calls(&Config::load()?.meetings_dir);
         println!("{}", calls.iter().filter(|call| call.in_progress).count());
+        return Ok(());
+    }
+    if matches!(args.first().map(String::as_str), Some("--meeting-names" | "--windows")) {
+        if !windows::may_read(true) {
+            return Err("This terminal may not read other apps' windows. Allow it in System Settings > Privacy & Security > Accessibility.".into());
+        }
+        match args.as_slice() {
+            [_] => println!("{:#?}", meeting::read(&Config::load()?.my_name)),
+            [_, app, depth @ ..] => {
+                let depth = depth.first().and_then(|depth| depth.parse().ok()).unwrap_or(8);
+                windows::of_app(app, |_| depth).iter().for_each(|window| print!("{}", window.outline()));
+            }
+            [] => unreachable!(),
+        }
         return Ok(());
     }
     let (input, seconds) = match args.as_slice() {

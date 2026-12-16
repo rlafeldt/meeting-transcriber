@@ -53,6 +53,11 @@ talking at once are the usual mistakes.
 Voice prints of the people you name, and your own, are kept in
 `~/Library/Application Support/Transcriber/voices.json` on this Mac. Delete the file to forget them.
 
+During a Zoom meeting the names on the participant tiles are offered when you name a speaker. In a meeting with
+exactly one other person, that person's voice gets their Zoom name without asking; a name you type or a voice you
+saved earlier wins. This needs Transcriber allowed under System Settings > Privacy & Security > Accessibility (macOS
+asks the first time), and Zoom in English for the one-other-person rule. Without the permission nothing else changes.
+
 ## Claude desktop
 
 Add to `~/Library/Application Support/Claude/claude_desktop_config.json` and restart Claude:
@@ -70,7 +75,9 @@ Then ask about "my current call". The text Claude reads is sent to Anthropic lik
 - `src/`: `meeting-router`, below
 
 `cargo run --release -p transcriber --bin transcriber-cli -- --replay mic.wav system.wav` runs recorded files through
-the live pipeline.
+the live pipeline. `transcriber-cli --meeting-names` prints what is read from a running meeting, and
+`transcriber-cli --windows <bundle id> [depth]` prints the window outline the names are read from, for when a
+meeting app changes its layout.
 
 ## meeting-router
 

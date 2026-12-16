@@ -26,6 +26,7 @@ struct Person {
     entries: Vec<usize>,
     print: Option<Vec<f32>>,
     name: Option<String>,
+    told: bool,
     is_me: bool,
 }
 
@@ -36,6 +37,8 @@ pub struct Conversation {
     entries: Vec<Entry>,
     alike_to_earlier_arrivals: Vec<Vec<f32>>,
     unnamed: Vec<String>,
+    in_meeting: Vec<String>,
+    only_other_in_meeting: Option<String>,
 }
 
 impl Conversation {
@@ -47,6 +50,8 @@ impl Conversation {
             entries: Vec::new(),
             alike_to_earlier_arrivals: Vec::new(),
             unnamed: Vec::new(),
+            in_meeting: Vec::new(),
+            only_other_in_meeting: None,
         }
     }
 
@@ -67,7 +72,20 @@ impl Conversation {
     }
 
     pub fn known_names(&self) -> Vec<String> {
-        self.voices.names()
+        let mut names = self.in_meeting.clone();
+        for name in self.voices.names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    pub fn in_meeting(&mut self, names: &[String], only_other: Option<&str>) -> Vec<Relabel> {
+        let named = |name: &str| Some(clean_name(name)).filter(|name| !name.is_empty());
+        self.in_meeting = names.iter().filter_map(|name| named(name)).collect();
+        self.only_other_in_meeting = only_other.and_then(named);
+        self.relabel()
     }
 
     pub fn latest_speaker(&self, track: Track) -> String {
@@ -106,9 +124,8 @@ impl Conversation {
     pub fn voices_learned(&self) -> Voices {
         let mut voices = self.voices.clone();
         for person in self.people() {
-            let Some(print) = &person.print else { continue };
-            if let Some(name) = self.given_name(&person.entries) {
-                voices.learn(&name, print, self.seconds(&person.entries));
+            if let (true, Some(name), Some(print)) = (person.told, &person.name, &person.print) {
+                voices.learn(name, print, self.seconds(&person.entries));
             }
         }
         if let Some((print, seconds)) = self.my_voice_on_this_call() {
@@ -171,28 +188,43 @@ impl Conversation {
             }
             if track == Track::Mic && is_a_call {
                 let name = self.given_name(&everyone).unwrap_or_else(|| self.my_name.clone());
-                people.push(Person { track, entries: everyone, print: None, name: Some(name), is_me: true });
+                people.push(Person { track, entries: everyone, print: None, name: Some(name), told: false, is_me: true });
                 continue;
             }
             let voices = self.voices_on(track);
             let only_me = track == Track::Mic && voices.len() <= 1;
             for entries in voices {
                 let print = self.print_of(&entries);
-                let name = self
-                    .given_name(&entries)
+                let given = self.given_name(&entries);
+                let told = given.is_some();
+                let name = given
                     .or_else(|| self.voices.recognise(&print).map(String::from))
                     .or_else(|| only_me.then(|| self.my_name.clone()));
                 let is_me = only_me || name.as_deref() == Some(&self.my_name);
-                people.push(Person { track, entries, print: Some(print), name, is_me });
+                people.push(Person { track, entries, print: Some(print), name, told, is_me });
             }
             let unprinted = self.on(track, |e| e.print.is_none());
             if !unprinted.is_empty() {
                 let name = self.given_name(&unprinted).or_else(|| (track == Track::Mic).then(|| self.my_name.clone()));
                 let is_me = track == Track::Mic || name.as_deref() == Some(&self.my_name);
-                people.push(Person { track, entries: unprinted, print: None, name, is_me });
+                people.push(Person { track, entries: unprinted, print: None, name, told: false, is_me });
             }
         }
+        self.name_the_only_other(&mut people);
         people
+    }
+
+    fn name_the_only_other(&self, people: &mut [Person]) {
+        let Some(name) = &self.only_other_in_meeting else { return };
+        let mut others = people.iter_mut().filter(|p| !p.is_me);
+        if let (Some(other), None) = (others.next(), others.next())
+            && other.track == Track::System
+            && other.name.is_none()
+            && *name != self.my_name
+        {
+            other.name = Some(name.clone());
+            other.told = true;
+        }
     }
 
     fn is_a_call(&self) -> bool {
@@ -375,6 +407,45 @@ mod tests {
         call.say(Track::Mic, ANA, 20.0);
         call.say(Track::System, ANA, 20.0);
         assert!(call.conversation.voices_learned().names().is_empty());
+    }
+
+    #[test]
+    fn the_only_other_person_in_the_meeting_names_the_only_other_voice() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::Mic, ME, 20.0);
+        call.say(Track::System, ANA, 8.0);
+        let renamed = call.conversation.in_meeting(&["Ana Lima".into()], Some("Ana Lima"));
+        assert_eq!(renamed, [Relabel { id: "28".into(), speaker: "Ana Lima".into() }]);
+        assert!(call.conversation.unnamed().is_empty());
+        assert_eq!(call.conversation.voices_learned().names(), ["Ana Lima", "Me"]);
+
+        call.say(Track::System, RUI, 5.0);
+        assert_eq!(call.speakers(), ["Me", "Person 1", "Person 2"]);
+        assert!(call.conversation.voices_learned().names().iter().all(|name| name != "Ana Lima"));
+    }
+
+    #[test]
+    fn a_name_i_gave_or_a_voice_i_saved_wins_over_the_name_in_the_meeting() {
+        let mut first = Call::with(Voices::default());
+        first.say(Track::System, ANA, 8.0);
+        first.conversation.in_meeting(&["Ana Lima".into()], Some("Ana Lima"));
+        first.rename("Ana Lima", "Ana");
+        assert_eq!(first.speakers(), ["Ana"]);
+
+        let mut second = Call::with(first.conversation.voices_learned());
+        second.say(Track::System, ANA, 8.0);
+        second.conversation.in_meeting(&["Ana Lima".into()], Some("Ana Lima"));
+        assert_eq!(second.speakers(), ["Ana"]);
+    }
+
+    #[test]
+    fn people_in_the_meeting_are_offered_as_names_before_saved_voices() {
+        let mut earlier = Call::with(Voices::default());
+        earlier.say(Track::System, RUI, 8.0);
+        earlier.rename("Other side", "Rui");
+        let mut call = Call::with(earlier.conversation.voices_learned());
+        call.conversation.in_meeting(&["Ana Lima".into(), " Rui ".into(), "\n".into()], None);
+        assert_eq!(call.conversation.known_names(), ["Ana Lima", "Rui"]);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::asr::{Job, JobQueue, LazyEngine, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
 use crate::conversation::{Conversation, Relabel};
+use crate::meeting::{self, Roster};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
 use crate::store::{self, CallPaths, Header, Line, Status};
@@ -27,6 +28,7 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(2500);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(150);
 const HEADER_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const SOUND_CHECK_AFTER: Duration = Duration::from_secs(4);
+const MEETING_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -212,6 +214,15 @@ impl Session {
                     .expect("track thread"),
             );
         }
+        if matches!(input, Input::Devices) {
+            let (shared, stop) = (shared.clone(), stop.clone());
+            threads.push(
+                std::thread::Builder::new()
+                    .name("meeting-names".into())
+                    .spawn(move || follow_meeting(shared, stop))
+                    .expect("meeting names thread"),
+            );
+        }
         let transcribing = {
             let (shared, queue) = (shared.clone(), queue.clone());
             std::thread::Builder::new()
@@ -349,6 +360,27 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
                 Err(e) => shared.notice(e),
             }
         }
+    }
+}
+
+fn follow_meeting(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    let mut roster = Roster::default();
+    let mut due = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if Instant::now() >= due {
+            due = Instant::now() + MEETING_CHECK_INTERVAL;
+            if let Some(reading) = meeting::read(&shared.config.my_name)
+                && roster.saw(&reading)
+            {
+                let mut conversation = shared.conversation.lock().unwrap();
+                let changes = conversation.in_meeting(roster.names(), roster.only_other());
+                if !changes.is_empty() {
+                    shared.save_live(&conversation);
+                    shared.announce(changes, &conversation);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

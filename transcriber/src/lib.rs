@@ -4,6 +4,7 @@ pub mod config;
 pub mod conversation;
 pub mod language;
 pub mod mcp;
+pub mod meeting;
 pub mod resample;
 pub mod segmenter;
 pub mod session;
@@ -11,6 +12,7 @@ pub mod speakers;
 pub mod store;
 pub mod voice;
 pub mod voices;
+pub mod windows;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const RATE: f32 = SAMPLE_RATE as f32;
