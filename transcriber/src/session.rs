@@ -28,7 +28,7 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(2500);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(150);
 const HEADER_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const SOUND_CHECK_AFTER: Duration = Duration::from_secs(4);
-const MEETING_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const MEETING_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

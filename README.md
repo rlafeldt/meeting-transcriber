@@ -53,9 +53,10 @@ talking at once are the usual mistakes.
 Voice prints of the people you name, and your own, are kept in
 `~/Library/Application Support/Transcriber/voices.json` on this Mac. Delete the file to forget them.
 
-During a Zoom meeting the names on the participant tiles are offered when you name a speaker. In a meeting with
-exactly one other person, that person is shown under their Zoom name without asking; a name you type or a voice you
-saved earlier wins. People choose their own Zoom name, so it labels that call only: a voice is remembered only under
+During a Zoom meeting the names of the participants are offered when you name a speaker. In a meeting with exactly
+one other person, that person is shown under their Zoom name without asking; a name you type or a voice you saved
+earlier wins. Zoom shows how many people are in the meeting only while its meeting controls or its participants list
+are on screen, so turn on "Always show meeting controls" in Zoom for this to work on every call. People choose their own Zoom name, so it labels that call only: a voice is remembered only under
 a name you typed. This needs Transcriber allowed under System Settings > Privacy & Security > Accessibility (macOS
 asks the first time). It was tested with Zoom in English. Without the permission nothing else changes.
 

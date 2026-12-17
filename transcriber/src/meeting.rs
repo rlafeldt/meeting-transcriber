@@ -3,6 +3,9 @@ use crate::windows::{self, Element};
 pub const ZOOM: &str = "us.zoom.xos";
 const ZOOM_MEETING_WINDOW: &str = "zm.meeting.window.main";
 const ZOOM_PARTICIPANTS_BUTTON: &str = "participant";
+const ZOOM_JOINED_ROW: &str = "ZMHCTableItemType_PANELIST";
+const ZOOM_ROLES: [&str; 4] = ["Host", "Co-host", "Guest", ZOOM_ME];
+const ZOOM_ME: &str = "me";
 const DEPTH_OF_A_MEETING_WINDOW: usize = 5;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,6 +27,18 @@ pub fn read(my_name: &str) -> Option<Reading> {
 pub fn zoom(windows: &[Element], my_name: &str) -> Option<Reading> {
     let meeting = windows.iter().find(|window| window.identifier == ZOOM_MEETING_WINDOW)?;
     let inside = meeting.all();
+    let counted = inside.iter().find(|element| element.identifier == ZOOM_PARTICIPANTS_BUTTON).and_then(|button| counted(&button.description));
+    let listed: Vec<(&str, bool)> = inside.iter().filter_map(|element| zoom_listed(element)).collect();
+    if !listed.is_empty() {
+        let mut others: Vec<String> = Vec::new();
+        for (name, _) in listed.iter().filter(|(_, is_me)| !is_me) {
+            if !others.iter().any(|other| other == name) {
+                others.push(name.to_string());
+            }
+        }
+        let zoom_says_which_one_is_me = listed.iter().any(|(_, is_me)| *is_me);
+        return Some(Reading { others, zoom_says_which_one_is_me, people: counted.or(Some(listed.len())) });
+    }
     let mut names: Vec<&str> = Vec::new();
     for name in inside.iter().filter_map(|element| zoom_tile(element)) {
         if !names.contains(&name) {
@@ -37,8 +52,20 @@ pub fn zoom(windows: &[Element], my_name: &str) -> Option<Reading> {
     let signed_in = names.iter().copied().filter(signed_in_as).max_by_key(|name| name.len());
     let me = signed_in.or_else(|| only_one_called(&names, my_name));
     names.retain(|name| Some(*name) != me);
-    let people = inside.iter().find(|element| element.identifier == ZOOM_PARTICIPANTS_BUTTON).and_then(|button| counted(&button.description));
-    Some(Reading { others: names.into_iter().map(String::from).collect(), zoom_says_which_one_is_me: signed_in.is_some(), people })
+    Some(Reading { others: names.into_iter().map(String::from).collect(), zoom_says_which_one_is_me: signed_in.is_some(), people: counted })
+}
+
+fn zoom_listed(element: &Element) -> Option<(&str, bool)> {
+    if element.identifier != ZOOM_JOINED_ROW {
+        return None;
+    }
+    let shown = element.children.iter().find(|child| child.role == "AXStaticText").map(|text| text.value.as_str())?;
+    let with_roles = shown.strip_suffix(')').and_then(|shown| shown.rsplit_once(" ("));
+    let roles = |listed: &str| listed.split(", ").map(str::to_owned).collect::<Vec<_>>();
+    match with_roles.map(|(name, listed)| (name, roles(listed))) {
+        Some((name, roles)) if roles.iter().all(|role| ZOOM_ROLES.contains(&role.as_str())) => Some((name, roles.iter().any(|role| role == ZOOM_ME))),
+        _ => Some((shown, false)),
+    }
 }
 
 fn zoom_tile(element: &Element) -> Option<&str> {
@@ -112,7 +139,7 @@ mod tests {
     fn zoom_call(tiles: &[&str], counted: usize, signed_in_as: Option<&str>) -> Vec<Element> {
         let mut outline = String::from("AXWindow  t=Zoom Meeting | id=zm.meeting.window.main\n");
         for name in tiles {
-            outline += &format!(" AXTabGroup  d={name}, Computer audio muted\n  AXButton  d={name}\n");
+            outline += &format!(" AXTabGroup  d={name}, Computer audio unmuted, Video off\n  AXImage  \n  AXButton  d={name}\n");
         }
         outline += " AXButton  d=Unmute my audio | id=audio\n";
         outline += " AXButton  d=End | id=leave\n";
@@ -124,6 +151,49 @@ mod tests {
         }
         outline += " AXButton  d=Search (⌘E)  ⌘E\n";
         from_outline(&outline)
+    }
+
+    fn zoom_call_with_the_list_open(tiles: &[&str], waiting: &[&str], joined: &[&str]) -> Vec<Element> {
+        let mut outline = String::from("AXWindow  t=Zoom Meeting | id=zm.meeting.window.main\n");
+        for name in tiles {
+            outline += &format!(" AXTabGroup  d={name}, Computer audio muted, Video off\n  AXImage  \n  AXButton  d={name}\n");
+        }
+        outline += " AXScrollArea  \n  AXOutline  d=Participants list\n";
+        if !waiting.is_empty() {
+            outline += &format!("   AXRow  \n    AXCell  id=ZMHCTableItemType_WAITINGLIST_Group\n     AXStaticText  v=Waiting room ({})\n     AXButton  d=Message\n", waiting.len());
+            for name in waiting {
+                outline += &format!("   AXRow  \n    AXCell  d={name} selected, press space to admit | id=ZMHCTableItemType_WAITINGLIST\n     AXStaticText  v={name}\n     AXButton  d=Admit\n     AXButton  d=Remove\n");
+            }
+            outline += &format!("   AXRow  \n    AXCell  id=ZMHCTableItemType_PANELIST_Group\n     AXStaticText  v=Joined ({})\n     AXImage  \n", joined.len());
+        }
+        for shown in joined {
+            outline += &format!("   AXRow  \n    AXCell  id=ZMHCTableItemType_PANELIST\n     AXStaticText  v={shown}\n     AXMenuButton  d=More options, collapsed\n     AXButton  d=Mute\n");
+        }
+        outline += &format!(" AXButton  d=Invite\n AXButton  d=Mute all\n AXUnknown  d=Participants ({})\n  AXButton  t=Close | d=Button\n", joined.len());
+        outline += "AXWindow  t=Zoom Workplace\n AXButton  d=Zoom, Ana Lima, In a Zoom Meeting, Basic account\n";
+        from_outline(&outline)
+    }
+
+    #[test]
+    fn the_open_participants_list_says_who_joined_and_which_one_is_me() {
+        let reading = zoom(&zoom_call_with_the_list_open(&["Rui Sá", "Ana Lima"], &[], &["Ana Lima (Host, me)", "Rui Sá"]), "Me").unwrap();
+        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: true, people: Some(2) });
+        let mut roster = Roster::default();
+        roster.saw(&reading);
+        assert_eq!(roster.only_other(), Some("Rui Sá"));
+    }
+
+    #[test]
+    fn someone_in_the_waiting_room_has_not_joined() {
+        let reading = zoom(&zoom_call_with_the_list_open(&["Ana Lima"], &["Rui Sá"], &["Ana Lima (Host, me)"]), "Me").unwrap();
+        assert_eq!(reading, Reading { others: Vec::new(), zoom_says_which_one_is_me: true, people: Some(1) });
+    }
+
+    #[test]
+    fn roles_are_not_part_of_a_name_but_other_brackets_are() {
+        let joined = ["Ana Lima (me)", "Rui Sá (Co-host)", "Eva Reis (Acme)", "Ivo Paz (Guest)"];
+        let reading = zoom(&zoom_call_with_the_list_open(&[], &[], &joined), "Me").unwrap();
+        assert_eq!(reading, Reading { others: names(&["Rui Sá", "Eva Reis (Acme)", "Ivo Paz"]), zoom_says_which_one_is_me: true, people: Some(4) });
     }
 
     fn names(others: &[&str]) -> Vec<String> {
