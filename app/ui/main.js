@@ -194,7 +194,8 @@ async function editName(row) {
       const name = row.querySelector(".speaker");
       (name.offsetParent ? name : transcript).focus({ preventScroll: true });
     }
-    if (!save || !to || to === from) return;
+    const confirmed = save && byKeyboard;
+    if (!save || !to || (to === from && !confirmed)) return;
     try {
       await invoke("rename_speaker", { line: row.dataset.line, to });
     } catch (error) {

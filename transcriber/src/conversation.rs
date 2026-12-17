@@ -113,7 +113,7 @@ impl Conversation {
     pub fn rename(&mut self, line_id: &str, to: &str) -> Vec<Relabel> {
         let to = clean_name(to);
         let said_by = self.entries.iter().find(|e| e.line.id == line_id).map(|e| e.line.speaker.clone());
-        let Some(from) = said_by.filter(|_| !to.is_empty()) else { return Vec::new() };
+        let Some(from) = said_by.filter(|_| !to.is_empty() && !self.unnamed.contains(&to)) else { return Vec::new() };
         for entry in self.entries.iter_mut().filter(|e| e.line.speaker == from) {
             entry.given = Some(to.clone());
         }
@@ -451,6 +451,31 @@ mod tests {
         assert_eq!(after.names(), ["Ana Lima", "Me"]);
         assert_eq!(after.recognise(&RUI), None);
         assert_eq!(after.recognise(&ANA), Some("Ana Lima"));
+    }
+
+    #[test]
+    fn confirming_the_name_read_from_the_meeting_saves_the_voice_under_it() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::Mic, ME, 20.0);
+        call.say(Track::System, ANA, 8.0);
+        call.conversation.in_meeting(&["Ana Lima".into()], Some("Ana Lima"));
+        assert_eq!(call.conversation.voices_learned().recognise(&ANA), None);
+        call.rename("Ana Lima", "Ana Lima");
+        assert_eq!(call.speakers(), ["Me", "Ana Lima"]);
+        assert_eq!(call.conversation.voices_learned().recognise(&ANA), Some("Ana Lima"));
+    }
+
+    #[test]
+    fn confirming_a_placeholder_label_saves_no_voice_under_it() {
+        let mut call = Call::with(Voices::default());
+        call.say(Track::System, ANA, 8.0);
+        call.rename("Other side", "Other side");
+        call.say(Track::System, RUI, 8.0);
+        call.rename("Person 2", "Person 2");
+        call.rename("Person 1", "Person 2");
+        assert_eq!(call.speakers(), ["Person 1", "Person 2"]);
+        assert_eq!(call.conversation.unnamed(), ["Person 1", "Person 2"]);
+        assert!(call.conversation.voices_learned().names().is_empty());
     }
 
     #[test]
