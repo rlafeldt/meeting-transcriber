@@ -128,7 +128,6 @@ impl Timing {
                     if last_draft_stopped {
                         self.final_waited_behind_a_stopped_draft_s.push(seen.waited_s);
                     }
-                    last_draft_stopped = false;
                 }
                 "line" if !seen.text.is_empty() => {
                     let sentence = sentences.entry(sentence_of(&seen.id)).or_default();
@@ -232,7 +231,8 @@ pub fn report(timing: &Timing) -> String {
     let _ = writeln!(out, "  finals waited for the model s: {}", spread(&timing.final_waited_for_the_model_s));
     let _ = writeln!(out, "  of which behind a stopped draft s: {}", spread(&timing.final_waited_behind_a_stopped_draft_s));
     let stopped: Vec<String> = timing.drafts_stopped_of_asked.iter().map(|(track, (stopped, asked))| format!("{track} {}", share(*stopped, *asked))).collect();
-    let _ = writeln!(out, "drafts stopped for a final: {} (most in a row on one track {})", stopped.join(", "), timing.most_drafts_stopped_in_a_row);
+    let stopped = if stopped.is_empty() { "-".to_string() } else { stopped.join(", ") };
+    let _ = writeln!(out, "drafts stopped for a final: {stopped} (most in a row on one track {})", timing.most_drafts_stopped_in_a_row);
     let _ = writeln!(out, "settled words a later shown draft changed: {}", share(timing.settled_words_a_draft_changed, timing.settled_words));
     let not_beginning = timing.drafts_anchored + timing.drafts_cut;
     let _ = writeln!(out, "drafts not beginning with the settled words: {} (anchor placed {}, cut {})", share(not_beginning, timing.drafts_after_settled), timing.drafts_anchored, timing.drafts_cut);
@@ -291,6 +291,18 @@ mod tests {
         assert_eq!(timing.final_waited_behind_a_stopped_draft_s, [0.2, 0.1]);
         assert_eq!((timing.drafts_stopped_of_asked["mic"], timing.most_drafts_stopped_in_a_row), ((3, 4), 3));
         assert!(report(&timing).contains("drafts stopped for a final: mic 3 of 4 (most in a row on one track 3)"));
+    }
+
+    #[test]
+    fn every_final_queued_behind_one_stopped_draft_counts_as_waiting_behind_it() {
+        let heard = |id: &str, partial, stopped, waited_s| Seen { at: 5.0, kind: "heard".into(), id: id.into(), partial, stopped, waited_s, ..Seen::default() };
+        let timeline = [heard("mic-1", true, true, 0.0), heard("system-1", false, false, 0.2), heard("mic-1", false, false, 0.9)];
+        assert_eq!(Timing::default().measure(&timeline).final_waited_behind_a_stopped_draft_s, [0.2, 0.9]);
+    }
+
+    #[test]
+    fn a_timeline_without_drafts_reports_no_stopped_drafts_plainly() {
+        assert!(report(&Timing::default()).contains("drafts stopped for a final: - (most in a row on one track 0)"));
     }
 
     #[test]

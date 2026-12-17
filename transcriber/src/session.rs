@@ -381,7 +381,7 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
                 let speech_s = (turn.speech.end - turn.speech.start).min(job.speech_s);
                 match hear(cut(&job.samples, turn.speech), speech_s) {
                     Ok(Outcome::Said(text)) => shared.show_turn(&job, n, turn, speech_s, text),
-                    Ok(Outcome::StoppedForAFinal) => {}
+                    Ok(Outcome::StoppedForAFinal) => unreachable!("only drafts are stopped for a final"),
                     Err(e) => shared.notice(e),
                 }
             }
