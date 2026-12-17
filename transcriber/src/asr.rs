@@ -44,7 +44,7 @@ impl Engine {
             state,
             languages: config.languages.clone(),
             call_language: CallLanguage::new(config.languages.len()),
-            tracks: TrackLanguages::default(),
+            track_languages: TrackLanguages::default(),
         })
     }
 }
@@ -72,7 +72,7 @@ pub struct Transcriber {
     state: WhisperState,
     languages: Vec<String>,
     call_language: CallLanguage,
-    tracks: TrackLanguages,
+    track_languages: TrackLanguages,
 }
 
 impl Transcriber {
@@ -86,13 +86,13 @@ impl Transcriber {
             samples
         };
         let speech_s = samples.len() as f32 / RATE;
-        let chosen = match self.tracks.judged(track) {
+        let chosen = match self.track_languages.judged(track) {
             _ if self.languages.len() == 1 => 0,
             Some(language) if preview => language,
             _ => {
                 let sounds_like = self.sounds_like(audio)?;
                 let language = self.call_language.choose(&sounds_like, speech_s, preview);
-                self.tracks.heard(track, language, speech_s);
+                self.track_languages.heard(track, language, speech_s);
                 language
             }
         };

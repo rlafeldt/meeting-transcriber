@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::agreement::{agreed, compared_words as words};
+use crate::agreement::{agreed, compared_words};
 use crate::session::SENTENCE_PADDING;
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -129,8 +129,8 @@ impl Timing {
                 self.first_draft_model_call_s.push(job.busy_s);
             }
             self.draft_gap_s.extend(sentence.drafts.windows(2).map(|pair| pair[1].at - pair[0].at));
-            let drafts: Vec<Vec<String>> = sentence.drafts.iter().map(|d| words(&d.text)).collect();
-            let final_words = words(&sentence.finals.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join(" "));
+            let drafts: Vec<Vec<String>> = sentence.drafts.iter().map(|d| compared_words(&d.text)).collect();
+            let final_words = compared_words(&sentence.finals.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join(" "));
             if !drafts[0].iter().any(|word| final_words.contains(word)) {
                 self.first_drafts_sharing_no_word_with_the_final += 1;
             }
@@ -198,19 +198,30 @@ pub fn report(timing: &Timing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Track;
+    use crate::session::Event;
 
     fn draft(at: f32, text: &str) -> Seen {
         Seen { at, kind: "line".into(), id: "system-1".into(), start_s: 1.0 - SENTENCE_PADDING, end_s: at, text: text.into(), partial: true, ..Seen::default() }
     }
 
-    fn last(at: f32, id: &str, end_s: f32, text: &str) -> Seen {
+    fn final_line(at: f32, id: &str, end_s: f32, text: &str) -> Seen {
         Seen { at, kind: "line".into(), id: id.into(), end_s, text: text.into(), ..Seen::default() }
     }
 
     #[test]
+    fn the_events_a_replay_writes_are_the_ones_the_report_reads() {
+        let line = |partial, text: &str| Event::Line { id: "system-1".into(), track: Track::System, speaker: "Ana Lima".into(), start_s: 1.0, end_s: 3.0, text: text.into(), partial };
+        let heard = Event::Heard { id: "system-1".into(), track: Track::System, partial: false, calls: 1, waited_s: 0.1, busy_s: 0.5 };
+        let timeline = [line(true, "Bom"), heard, line(false, "Bom dia.")].iter().map(|event| serde_json::to_string(event).unwrap()).collect::<Vec<_>>().join("\n");
+        let timing = Timing::default().measure(&read(&timeline).unwrap());
+        assert_eq!((timing.sentences, timing.sentences_without_draft, timing.final_calls), (1, 0, 1));
+    }
+
+    #[test]
     fn words_are_compared_without_case_or_punctuation() {
-        assert_eq!(words("Bom dia, Ana Lima!"), ["bom", "dia", "ana", "lima"]);
-        assert_eq!(agreed(&words("Bom dia, Ana."), &words("bom dia Rui")), 2);
+        assert_eq!(compared_words("Bom dia, Ana Lima!"), ["bom", "dia", "ana", "lima"]);
+        assert_eq!(agreed(&compared_words("Bom dia, Ana."), &compared_words("bom dia Rui")), 2);
     }
 
     #[test]
@@ -219,7 +230,7 @@ mod tests {
             draft(2.5, "Bom dia"),
             draft(3.5, "Bom dia Ana"),
             draft(4.5, "Bom tia Ana Lima"),
-            last(6.0, "system-1", 5.0, "Bom dia, Ana Lima."),
+            final_line(6.0, "system-1", 5.0, "Bom dia, Ana Lima."),
         ];
         let timing = Timing::default().measure(&timeline);
         assert_eq!(timing.settled_words, 2);
@@ -231,7 +242,7 @@ mod tests {
 
     #[test]
     fn a_word_the_final_inserted_does_not_count_the_settled_words_after_it_as_changed() {
-        let timeline = [draft(2.5, "bom dia Ana"), draft(3.5, "bom dia Ana"), last(6.0, "system-1", 5.0, "Oi, bom dia, Ana.")];
+        let timeline = [draft(2.5, "bom dia Ana"), draft(3.5, "bom dia Ana"), final_line(6.0, "system-1", 5.0, "Oi, bom dia, Ana.")];
         let timing = Timing::default().measure(&timeline);
         assert_eq!((timing.settled_words, timing.settled_words_the_final_changed), (3, 0));
         assert_eq!(timing.first_drafts_sharing_no_word_with_the_final, 0);
@@ -239,14 +250,14 @@ mod tests {
 
     #[test]
     fn a_first_draft_in_another_language_shares_no_word_with_its_final() {
-        let timeline = [draft(2.5, "Good morning"), last(6.0, "system-1", 5.0, "Bom dia.")];
+        let timeline = [draft(2.5, "Good morning"), final_line(6.0, "system-1", 5.0, "Bom dia.")];
         assert_eq!(Timing::default().measure(&timeline).first_drafts_sharing_no_word_with_the_final, 1);
     }
 
     #[test]
     fn the_first_drafts_time_splits_into_asking_waiting_and_the_model_call() {
         let job = Seen { at: 2.6, kind: "heard".into(), id: "system-1".into(), partial: true, calls: 1, waited_s: 0.3, busy_s: 0.7, ..Seen::default() };
-        let timing = Timing::default().measure(&[draft(2.5, "Bom"), job, last(6.0, "system-1", 5.2, "Bom dia.")]);
+        let timing = Timing::default().measure(&[draft(2.5, "Bom"), job, final_line(6.0, "system-1", 5.2, "Bom dia.")]);
         assert!((timing.first_draft_asked_after_speech_s[0] - 0.6).abs() < 1e-4);
         assert_eq!(timing.first_draft_waited_for_the_model_s, [0.3]);
         assert_eq!(timing.first_draft_model_call_s, [0.7]);
@@ -254,7 +265,7 @@ mod tests {
 
     #[test]
     fn latency_runs_from_speech_start_to_the_first_draft_and_from_speech_end_to_the_final() {
-        let timeline = [draft(2.5, "Bom"), draft(3.5, "Bom dia"), last(6.0, "system-1", 5.2, "Bom dia.")];
+        let timeline = [draft(2.5, "Bom"), draft(3.5, "Bom dia"), final_line(6.0, "system-1", 5.2, "Bom dia.")];
         let timing = Timing::default().measure(&timeline);
         assert!((timing.first_draft_s[0] - 1.5).abs() < 1e-4);
         assert_eq!(timing.draft_gap_s, [1.0]);
@@ -263,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_sentence_split_between_two_speakers_is_one_sentence_with_two_finals() {
-        let timeline = [last(6.0, "system-1", 3.0, "Bom dia."), last(7.0, "system-1-1", 5.0, "Oi."), last(8.0, "mic-1", 7.5, "Tudo bem?")];
+        let timeline = [final_line(6.0, "system-1", 3.0, "Bom dia."), final_line(7.0, "system-1-1", 5.0, "Oi."), final_line(8.0, "mic-1", 7.5, "Tudo bem?")];
         let timing = Timing::default().measure(&timeline);
         assert_eq!(timing.sentences_without_draft, 2);
         assert_eq!(timing.final_late_s, [0.5, 3.0, 2.0]);
