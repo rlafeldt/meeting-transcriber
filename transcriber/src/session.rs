@@ -808,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lines_first_draft_runs_to_its_end_while_a_final_waits_but_its_second_draft_is_stopped() {
+    fn a_draft_becomes_stoppable_only_once_its_line_shows_text() {
         let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
         let mut agreement = Agreement::default();
         assert!(!stoppable(&draft_of(1, 1.0), &agreement));
@@ -831,8 +831,27 @@ mod tests {
         let mut agreement = Agreement::default();
         shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(String::new())));
         assert!(!stoppable(&draft_of(1, 1.0), &agreement));
-        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::StoppedForAFinal));
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(String::new())));
         assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn an_empty_draft_that_clears_its_line_makes_the_next_draft_unstoppable_again() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(String::new())));
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn an_empty_draft_after_settled_words_leaves_them_on_screen_and_the_next_draft_stoppable() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        for text in ["Bom dia Ana", "Bom dia Ana Lima", ""] {
+            shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(text.into())));
+        }
+        assert!(stoppable(&draft_of(1, 1.0), &agreement));
     }
 
     #[test]

@@ -68,11 +68,12 @@ pub struct Agreement {
     start_s: f32,
     settled: Vec<Word>,
     previous: Vec<Word>,
+    showing_text: bool,
 }
 
 impl Agreement {
     pub fn shows_text(&self, line: u64, start_s: f32) -> bool {
-        line == self.line && start_s == self.start_s && !self.previous.is_empty()
+        line == self.line && start_s == self.start_s && self.showing_text
     }
 
     pub fn show(&mut self, line: u64, start_s: f32, draft: &str) -> (String, Option<Fit>) {
@@ -81,6 +82,7 @@ impl Agreement {
         }
         let draft = words(draft);
         if draft.is_empty() {
+            self.showing_text = !self.settled.is_empty();
             return (join(&self.settled), None);
         }
         let had_settled = !self.settled.is_empty();
@@ -98,6 +100,7 @@ impl Agreement {
         };
         let shown = join(self.settled.iter().chain(&draft[tail_from..]));
         self.previous = draft;
+        self.showing_text = !shown.is_empty();
         (shown, had_settled.then_some(fit))
     }
 }
