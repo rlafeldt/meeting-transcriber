@@ -29,6 +29,7 @@ const LEVEL_INTERVAL: Duration = Duration::from_millis(150);
 const HEADER_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const SOUND_CHECK_AFTER: Duration = Duration::from_secs(4);
 const MEETING_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const REST_PER_TIME_SPENT_READING: u32 = 10;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -369,8 +370,10 @@ fn follow_meeting(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= due {
-            due = Instant::now() + MEETING_CHECK_INTERVAL;
-            if let Some(reading) = meetings.read(&shared.config.my_name)
+            let asked = Instant::now();
+            let reading = meetings.read(&shared.config.my_name);
+            due = Instant::now() + MEETING_CHECK_INTERVAL.max(asked.elapsed() * REST_PER_TIME_SPENT_READING);
+            if let Some(reading) = reading
                 && roster.saw(&reading)
             {
                 let mut conversation = shared.conversation.lock().unwrap();

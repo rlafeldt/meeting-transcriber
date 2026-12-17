@@ -33,7 +33,7 @@ fn main() -> Result<(), String> {
             [_, app, depth @ ..] => {
                 let depth = depth.first().and_then(|depth| depth.parse().ok()).unwrap_or(8);
                 let mut web = windows::WebContent::default();
-                if meeting::MEET_BROWSERS.contains(&app.as_str()) && web.show(app) {
+                if meeting::shows_pages_only_when_asked(app) && web.show(app) {
                     std::thread::sleep(BROWSER_SHOWS_A_PAGE_AFTER);
                 }
                 let read = windows::of_app(app, |_| depth);

@@ -60,10 +60,11 @@ are on screen, so turn on "Always show meeting controls" in Zoom for this to wor
 a name you typed. This needs Transcriber allowed under System Settings > Privacy & Security > Accessibility (macOS
 asks the first time). It was tested with Zoom in English. Without the permission nothing else changes.
 
-Google Meet in Chrome is read the same way, but only while Meet's People panel is open: that list is where Meet says
-which participant is you. While a Meet call is on screen during a recording, Transcriber asks Chrome to describe its
-pages the way it does for a screen reader, and turns that off again when the recording stops. It was tested in English
-and with one person in the call; a call with two people has not been tried yet.
+Google Meet in Safari or Chrome is read the same way, but only while Meet's People panel is open: that list is where
+Meet says which participant is you and how many people are in the call. Opening the panel once during a call is
+enough. The call has to be the tab in front in its window. In Chrome, while a Meet call is on screen during a
+recording, Transcriber asks Chrome to describe its pages the way it does for a screen reader, and turns that off again
+when the recording stops. It was tested in English with two people in the call.
 
 ## Claude desktop
 

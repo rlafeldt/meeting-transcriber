@@ -8,7 +8,9 @@ const ZOOM_ROLES: [&str; 4] = ["Host", "Co-host", "Guest", ZOOM_ME];
 const ZOOM_ME: &str = "me";
 const DEPTH_OF_A_MEETING_WINDOW: usize = 5;
 
-pub const MEET_BROWSERS: [&str; 1] = ["com.google.Chrome"];
+const SAFARI: &str = "com.apple.Safari";
+const CHROME: &str = "com.google.Chrome";
+const MEET_BROWSERS: [&str; 2] = [SAFARI, CHROME];
 const MEET_WINDOW: &str = "Meet - ";
 const MEET_PAGE: &str = "https://meet.google.com/";
 const MEET_PARTICIPANTS: &str = "Participants";
@@ -45,12 +47,18 @@ impl Meetings {
         if !read.windows.iter().any(shows_meet) {
             return None;
         }
-        self.waiting_for_a_page |= self.web.show(browser);
+        if shows_pages_only_when_asked(browser) {
+            self.waiting_for_a_page |= self.web.show(browser);
+        }
         if read.cut_short {
             return None;
         }
         meet(&read.windows)
     }
+}
+
+pub fn shows_pages_only_when_asked(browser: &str) -> bool {
+    browser == CHROME
 }
 
 fn zoom_now(my_name: &str) -> Option<Reading> {
