@@ -1,5 +1,7 @@
 const STAYS_THE_SAME: f32 = 0.9;
 const USUAL_LANGUAGE: f32 = 0.9;
+use crate::Track;
+
 const DOUBT: f32 = 0.03;
 const ENOUGH_TO_JUDGE_S: f32 = 1.5;
 
@@ -46,6 +48,21 @@ impl CallLanguage {
         let total: f32 = belief.iter().sum::<f32>().max(f32::EPSILON);
         belief.iter_mut().for_each(|b| *b /= total);
         Self { belief }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LineLanguages {
+    kept: [Option<(u64, usize)>; 2],
+}
+
+impl LineLanguages {
+    pub fn kept(&self, track: Track, line: u64) -> Option<usize> {
+        self.kept[track.index()].filter(|(kept_for, _)| *kept_for == line).map(|(_, language)| language)
+    }
+
+    pub fn heard(&mut self, track: Track, line: u64, language: usize, speech_s: f32) {
+        self.kept[track.index()] = (speech_s >= ENOUGH_TO_JUDGE_S).then_some((line, language));
     }
 }
 
@@ -103,6 +120,17 @@ mod tests {
         assert_eq!(format!("{call:?}"), before);
         assert_eq!(call.choose(&[0.9, 0.05], 2.0, false), PT);
         assert_eq!(call.likeliest(), PT);
+    }
+
+    #[test]
+    fn a_lines_language_is_kept_once_it_had_enough_speech_to_judge() {
+        let mut lines = LineLanguages::default();
+        lines.heard(Track::Mic, 4, PT, 1.1);
+        assert_eq!(lines.kept(Track::Mic, 4), None);
+        lines.heard(Track::Mic, 4, PT, 2.0);
+        assert_eq!(lines.kept(Track::Mic, 4), Some(PT));
+        assert_eq!(lines.kept(Track::Mic, 5), None);
+        assert_eq!(lines.kept(Track::System, 4), None);
     }
 
     #[test]
