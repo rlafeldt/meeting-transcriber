@@ -1,4 +1,4 @@
-use crate::windows::{self, Element};
+use crate::windows::{self, Element, WebContent};
 
 pub const ZOOM: &str = "us.zoom.xos";
 const ZOOM_MEETING_WINDOW: &str = "zm.meeting.window.main";
@@ -8,14 +8,52 @@ const ZOOM_ROLES: [&str; 4] = ["Host", "Co-host", "Guest", ZOOM_ME];
 const ZOOM_ME: &str = "me";
 const DEPTH_OF_A_MEETING_WINDOW: usize = 5;
 
+pub const MEET_BROWSERS: [&str; 1] = ["com.google.Chrome"];
+const MEET_WINDOW: &str = "Meet - ";
+const MEET_PAGE: &str = "https://meet.google.com/";
+const MEET_PARTICIPANTS: &str = "Participants";
+const MEET_COUNT: &str = "Contributors ";
+const MEET_ME: &str = "(You)";
+const DEPTH_OF_A_WEB_PAGE: usize = 40;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reading {
     pub others: Vec<String>,
-    pub zoom_says_which_one_is_me: bool,
+    pub the_app_says_which_one_is_me: bool,
     pub people: Option<usize>,
 }
 
-pub fn read(my_name: &str) -> Option<Reading> {
+#[derive(Debug, Default)]
+pub struct Meetings {
+    web: WebContent,
+    waiting_for_a_page: bool,
+}
+
+impl Meetings {
+    pub fn read(&mut self, my_name: &str) -> Option<Reading> {
+        self.waiting_for_a_page = false;
+        zoom_now(my_name).or_else(|| MEET_BROWSERS.iter().find_map(|browser| self.meet_in(browser)))
+    }
+
+    pub fn is_waiting_for_a_page(&self) -> bool {
+        self.waiting_for_a_page
+    }
+
+    fn meet_in(&mut self, browser: &str) -> Option<Reading> {
+        let shows_meet = |window: &Element| window.title.starts_with(MEET_WINDOW);
+        let read = windows::of_app(browser, |window| if shows_meet(window) { DEPTH_OF_A_WEB_PAGE } else { 0 });
+        if !read.windows.iter().any(shows_meet) {
+            return None;
+        }
+        self.waiting_for_a_page |= self.web.show(browser);
+        if read.cut_short {
+            return None;
+        }
+        meet(&read.windows)
+    }
+}
+
+fn zoom_now(my_name: &str) -> Option<Reading> {
     let depth = |window: &Element| if window.identifier == ZOOM_MEETING_WINDOW { DEPTH_OF_A_MEETING_WINDOW } else { 1 };
     let read = windows::of_app(ZOOM, depth);
     if read.cut_short {
@@ -24,20 +62,42 @@ pub fn read(my_name: &str) -> Option<Reading> {
     zoom(&read.windows, my_name)
 }
 
+pub fn meet(windows: &[Element]) -> Option<Reading> {
+    let on_meet: Vec<&Element> = windows.iter().flat_map(Element::all).filter(|element| element.url.starts_with(MEET_PAGE)).flat_map(Element::all).collect();
+    let list = on_meet.iter().find(|element| element.role == "AXList" && element.title == MEET_PARTICIPANTS)?;
+    let listed: Vec<(&str, bool)> = list.children.iter().filter_map(meet_listed).collect();
+    let counted = on_meet.iter().find_map(|element| element.title.strip_prefix(MEET_COUNT).filter(|_| element.role == "AXButton")?.parse::<usize>().ok());
+    let the_app_says_which_one_is_me = listed.iter().filter(|(_, is_me)| *is_me).count() == 1;
+    Some(Reading { others: others_among(&listed), the_app_says_which_one_is_me, people: Some(counted.unwrap_or(0).max(listed.len())) })
+}
+
+fn meet_listed(element: &Element) -> Option<(&str, bool)> {
+    if element.role != "AXGroup" || element.title.is_empty() {
+        return None;
+    }
+    let mut shown = element.children.iter().filter(|child| child.role == "AXStaticText").map(|text| text.value.as_str());
+    let is_me = shown.next() == Some(element.title.as_str()) && shown.any(|text| text == MEET_ME);
+    Some((&element.title, is_me))
+}
+
+fn others_among(listed: &[(&str, bool)]) -> Vec<String> {
+    let mut others: Vec<String> = Vec::new();
+    for (name, _) in listed.iter().filter(|(_, is_me)| !is_me) {
+        if !others.iter().any(|other| other == name) {
+            others.push(name.to_string());
+        }
+    }
+    others
+}
+
 pub fn zoom(windows: &[Element], my_name: &str) -> Option<Reading> {
     let meeting = windows.iter().find(|window| window.identifier == ZOOM_MEETING_WINDOW)?;
     let inside = meeting.all();
     let counted = inside.iter().find(|element| element.identifier == ZOOM_PARTICIPANTS_BUTTON).and_then(|button| counted(&button.description));
     let listed: Vec<(&str, bool)> = inside.iter().filter_map(|element| zoom_listed(element)).collect();
     if !listed.is_empty() {
-        let mut others: Vec<String> = Vec::new();
-        for (name, _) in listed.iter().filter(|(_, is_me)| !is_me) {
-            if !others.iter().any(|other| other == name) {
-                others.push(name.to_string());
-            }
-        }
-        let zoom_says_which_one_is_me = listed.iter().any(|(_, is_me)| *is_me);
-        return Some(Reading { others, zoom_says_which_one_is_me, people: counted.or(Some(listed.len())) });
+        let the_app_says_which_one_is_me = listed.iter().any(|(_, is_me)| *is_me);
+        return Some(Reading { others: others_among(&listed), the_app_says_which_one_is_me, people: counted.or(Some(listed.len())) });
     }
     let mut names: Vec<&str> = Vec::new();
     for name in inside.iter().filter_map(|element| zoom_tile(element)) {
@@ -52,7 +112,7 @@ pub fn zoom(windows: &[Element], my_name: &str) -> Option<Reading> {
     let signed_in = names.iter().copied().filter(signed_in_as).max_by_key(|name| name.len());
     let me = signed_in.or_else(|| only_one_called(&names, my_name));
     names.retain(|name| Some(*name) != me);
-    Some(Reading { others: names.into_iter().map(String::from).collect(), zoom_says_which_one_is_me: signed_in.is_some(), people: counted })
+    Some(Reading { others: names.into_iter().map(String::from).collect(), the_app_says_which_one_is_me: signed_in.is_some(), people: counted })
 }
 
 fn zoom_listed(element: &Element) -> Option<(&str, bool)> {
@@ -112,7 +172,7 @@ impl Roster {
                 self.names.push(name.clone());
             }
         }
-        let others_for_sure = reading.zoom_says_which_one_is_me.then_some(reading.others.as_slice());
+        let others_for_sure = reading.the_app_says_which_one_is_me.then_some(reading.others.as_slice());
         self.seen_as_a_group |= reading.people.is_some_and(|people| people > 2) || others_for_sure.is_some_and(|others| others.len() > 1);
         if let (Some([other]), Some(2)) = (others_for_sure, reading.people) {
             let someone_else = self.the_other_of_a_pair.as_ref().is_some_and(|earlier| earlier != other);
@@ -177,7 +237,7 @@ mod tests {
     #[test]
     fn the_open_participants_list_says_who_joined_and_which_one_is_me() {
         let reading = zoom(&zoom_call_with_the_list_open(&["Rui Sá", "Ana Lima"], &[], &["Ana Lima (Host, me)", "Rui Sá"]), "Me").unwrap();
-        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: true, people: Some(2) });
+        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), the_app_says_which_one_is_me: true, people: Some(2) });
         let mut roster = Roster::default();
         roster.saw(&reading);
         assert_eq!(roster.only_other(), Some("Rui Sá"));
@@ -186,14 +246,14 @@ mod tests {
     #[test]
     fn someone_in_the_waiting_room_has_not_joined() {
         let reading = zoom(&zoom_call_with_the_list_open(&["Ana Lima"], &["Rui Sá"], &["Ana Lima (Host, me)"]), "Me").unwrap();
-        assert_eq!(reading, Reading { others: Vec::new(), zoom_says_which_one_is_me: true, people: Some(1) });
+        assert_eq!(reading, Reading { others: Vec::new(), the_app_says_which_one_is_me: true, people: Some(1) });
     }
 
     #[test]
     fn roles_are_not_part_of_a_name_but_other_brackets_are() {
         let joined = ["Ana Lima (me)", "Rui Sá (Co-host)", "Eva Reis (Acme)", "Ivo Paz (Guest)"];
         let reading = zoom(&zoom_call_with_the_list_open(&[], &[], &joined), "Me").unwrap();
-        assert_eq!(reading, Reading { others: names(&["Rui Sá", "Eva Reis (Acme)", "Ivo Paz"]), zoom_says_which_one_is_me: true, people: Some(4) });
+        assert_eq!(reading, Reading { others: names(&["Rui Sá", "Eva Reis (Acme)", "Ivo Paz"]), the_app_says_which_one_is_me: true, people: Some(4) });
     }
 
     fn names(others: &[&str]) -> Vec<String> {
@@ -203,7 +263,7 @@ mod tests {
     #[test]
     fn alone_in_a_zoom_meeting_there_is_nobody_to_name() {
         let reading = zoom(&zoom_call(&["Ana Lima"], 1, Some("Ana Lima")), "Me").unwrap();
-        assert_eq!(reading, Reading { others: Vec::new(), zoom_says_which_one_is_me: true, people: Some(1) });
+        assert_eq!(reading, Reading { others: Vec::new(), the_app_says_which_one_is_me: true, people: Some(1) });
         let mut roster = Roster::default();
         assert!(!roster.saw(&reading));
         assert_eq!(roster.only_other(), None);
@@ -228,7 +288,7 @@ mod tests {
     #[test]
     fn without_the_zoom_home_window_my_own_name_only_keeps_my_tile_out_of_the_suggestions() {
         let reading = zoom(&zoom_call(&["Rui Sá", "Ana Lima"], 2, None), "ana").unwrap();
-        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: false, people: Some(2) });
+        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), the_app_says_which_one_is_me: false, people: Some(2) });
         let two_anas = zoom(&zoom_call(&["Ana Sá", "Ana Lima"], 2, None), "Ana").unwrap();
         assert_eq!(two_anas.others, ["Ana Sá", "Ana Lima"]);
 
@@ -256,8 +316,8 @@ mod tests {
     #[test]
     fn the_other_side_is_named_only_when_zoom_counts_two_people() {
         let mut roster = Roster::default();
-        roster.saw(&Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: true, people: None });
-        roster.saw(&Reading { others: names(&["Rui Sá"]), zoom_says_which_one_is_me: true, people: Some(1) });
+        roster.saw(&Reading { others: names(&["Rui Sá"]), the_app_says_which_one_is_me: true, people: None });
+        roster.saw(&Reading { others: names(&["Rui Sá"]), the_app_says_which_one_is_me: true, people: Some(1) });
         assert_eq!(roster.only_other(), None);
     }
 
@@ -298,6 +358,70 @@ mod tests {
         roster.saw(&zoom(&zoom_call(&["Rui Sá", "Ana Lima"], 2, Some("Ana Lima")), "Me").unwrap());
         assert_eq!(roster.names(), ["Rui Sá", "Eva Reis"]);
         assert_eq!(roster.only_other(), None);
+    }
+
+    fn meet_call(page: &str, contributors: Option<usize>, listed: &[(&str, &[&str])]) -> Vec<Element> {
+        let mut outline = format!("AXWindow  t=Meet - abc-defg-hij - Google Chrome\n AXGroup  \n  AXWebArea  t=Meet - abc-defg-hij | u={page}\n");
+        outline += "   AXGroup  t=Side panel | d=Side panel\n    AXHeading  t=People | d=People\n";
+        if let Some(contributors) = contributors {
+            outline += &format!("    AXButton  t=Contributors {contributors}\n");
+        }
+        outline += "    AXGroup  t=In call | d=In call\n     AXList  t=Participants | d=Participants\n";
+        for (name, shown) in listed {
+            outline += &format!("      AXGroup  t={name} | d={name}\n       AXGroup  \n");
+            for text in *shown {
+                outline += &format!("       AXStaticText  v={text}\n");
+            }
+            outline += "       AXGroup  \n        AXStaticText  v=Meeting host\n";
+        }
+        outline += "   AXButton  t=Leave call | d=Leave call\n";
+        from_outline(&outline)
+    }
+
+    const MEET: &str = "https://meet.google.com/abc-defg-hij";
+
+    #[test]
+    fn the_people_panel_of_a_meet_call_says_who_is_there_and_which_one_is_me() {
+        let reading = meet(&meet_call(MEET, Some(2), &[("Ana Lima", &["Ana Lima", "(You)"]), ("Rui Sá", &["Rui Sá"])])).unwrap();
+        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), the_app_says_which_one_is_me: true, people: Some(2) });
+        let mut roster = Roster::default();
+        roster.saw(&reading);
+        assert_eq!(roster.only_other(), Some("Rui Sá"));
+    }
+
+    #[test]
+    fn alone_in_a_meet_call_there_is_nobody_to_name() {
+        let reading = meet(&meet_call(MEET, Some(1), &[("Ana Lima", &["Ana Lima", "(You)"])])).unwrap();
+        assert_eq!(reading, Reading { others: Vec::new(), the_app_says_which_one_is_me: true, people: Some(1) });
+    }
+
+    #[test]
+    fn a_guest_who_calls_themselves_you_is_not_taken_for_me() {
+        let reading = meet(&meet_call(MEET, Some(2), &[("Ana Lima", &["Ana Lima"]), ("(You)", &["(You)"])])).unwrap();
+        assert_eq!(reading, Reading { others: names(&["Ana Lima", "(You)"]), the_app_says_which_one_is_me: false, people: Some(2) });
+        let two_marked = meet(&meet_call(MEET, Some(2), &[("Ana Lima", &["Ana Lima", "(You)"]), ("Rui Sá", &["Rui Sá", "(You)"])])).unwrap();
+        assert!(!two_marked.the_app_says_which_one_is_me);
+    }
+
+    #[test]
+    fn more_contributors_than_the_list_shows_is_a_group() {
+        let reading = meet(&meet_call(MEET, Some(3), &[("Ana Lima", &["Ana Lima", "(You)"]), ("Rui Sá", &["Rui Sá"])])).unwrap();
+        assert_eq!(reading.people, Some(3));
+        let uncounted = meet(&meet_call(MEET, None, &[("Ana Lima", &["Ana Lima", "(You)"]), ("Rui Sá", &["Rui Sá"])])).unwrap();
+        assert_eq!(uncounted.people, Some(2));
+    }
+
+    #[test]
+    fn a_page_that_only_looks_like_meet_is_not_read() {
+        let listed: &[(&str, &[&str])] = &[("Ana Lima", &["Ana Lima", "(You)"]), ("Rui Sá", &["Rui Sá"])];
+        assert_eq!(meet(&meet_call("https://meet.google.com.example.org/abc", Some(2), listed)), None);
+        assert_eq!(meet(&meet_call("", Some(2), listed)), None);
+    }
+
+    #[test]
+    fn a_meet_call_with_the_people_panel_closed_reads_nothing() {
+        let outline = format!("AXWindow  t=Meet - abc-defg-hij - Google Chrome\n AXWebArea  t=Meet - abc-defg-hij | u={MEET}\n  AXStaticText  v=Ana Lima\n  AXButton  t=Leave call\n");
+        assert_eq!(meet(&from_outline(&outline)), None);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::asr::{Job, JobQueue, LazyEngine, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
 use crate::conversation::{Conversation, Relabel};
-use crate::meeting::{self, Roster};
+use crate::meeting::{Meetings, Roster};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
 use crate::store::{self, CallPaths, Header, Line, Status};
@@ -365,11 +365,12 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
 
 fn follow_meeting(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
     let mut roster = Roster::default();
+    let mut meetings = Meetings::default();
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= due {
             due = Instant::now() + MEETING_CHECK_INTERVAL;
-            if let Some(reading) = meeting::read(&shared.config.my_name)
+            if let Some(reading) = meetings.read(&shared.config.my_name)
                 && roster.saw(&reading)
             {
                 let mut conversation = shared.conversation.lock().unwrap();

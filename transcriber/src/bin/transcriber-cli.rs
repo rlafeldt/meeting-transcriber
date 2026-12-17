@@ -6,6 +6,8 @@ use transcriber::{capture, meeting, windows};
 use transcriber::session::{Event, Input, Session, Sink};
 use transcriber::store::clock;
 
+const BROWSER_SHOWS_A_PAGE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--calls-in-progress"] {
@@ -18,9 +20,22 @@ fn main() -> Result<(), String> {
             return Err("This terminal may not read other apps' windows. Allow it in System Settings > Privacy & Security > Accessibility.".into());
         }
         match args.as_slice() {
-            [_] => println!("{:#?}", meeting::read(&Config::load()?.my_name)),
+            [_] => {
+                let my_name = Config::load()?.my_name;
+                let mut meetings = meeting::Meetings::default();
+                let mut reading = meetings.read(&my_name);
+                if meetings.is_waiting_for_a_page() {
+                    std::thread::sleep(BROWSER_SHOWS_A_PAGE_AFTER);
+                    reading = meetings.read(&my_name);
+                }
+                println!("{reading:#?}");
+            }
             [_, app, depth @ ..] => {
                 let depth = depth.first().and_then(|depth| depth.parse().ok()).unwrap_or(8);
+                let mut web = windows::WebContent::default();
+                if meeting::MEET_BROWSERS.contains(&app.as_str()) && web.show(app) {
+                    std::thread::sleep(BROWSER_SHOWS_A_PAGE_AFTER);
+                }
                 let read = windows::of_app(app, |_| depth);
                 read.windows.iter().for_each(|window| print!("{}", window.outline()));
                 if read.cut_short {
