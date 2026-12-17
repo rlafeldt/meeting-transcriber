@@ -141,8 +141,9 @@ impl Timing {
             let mut settled: Vec<String> = Vec::new();
             let mut changed_later = Vec::new();
             for (k, pair) in drafts.windows(2).enumerate() {
-                let newly = settled.len()..agreed(&pair[0], &pair[1]).max(settled.len());
-                settled.extend(pair[1][newly].iter().cloned());
+                if let Some(newly) = pair[1].get(settled.len()..agreed(&pair[0], &pair[1]).max(settled.len())) {
+                    settled.extend(newly.iter().cloned());
+                }
                 changed_later.resize(settled.len(), false);
                 if let Some(next) = drafts.get(k + 2) {
                     for (changed, kept) in changed_later.iter_mut().zip(kept_in(&settled, next)) {
@@ -238,6 +239,13 @@ mod tests {
         assert_eq!(timing.settled_words_the_final_changed, 0);
         assert_eq!(timing.shown_words_the_next_draft_changed, 1);
         assert_eq!(timing.shown_words, 5);
+    }
+
+    #[test]
+    fn a_draft_shorter_than_the_settled_words_settles_nothing_more() {
+        let timeline = [draft(2.5, "Bom dia Ana"), draft(3.5, "Bom dia Ana"), draft(4.5, "Oi"), draft(5.5, "Oi"), final_line(6.0, "system-1", 5.0, "Bom dia, Ana.")];
+        let timing = Timing::default().measure(&timeline);
+        assert_eq!((timing.settled_words, timing.settled_words_a_draft_changed), (3, 3));
     }
 
     #[test]

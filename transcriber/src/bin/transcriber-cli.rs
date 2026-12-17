@@ -6,7 +6,7 @@ use transcriber::asr::LazyEngine;
 use transcriber::config::Config;
 use transcriber::{capture, meeting, timing, windows};
 use transcriber::session::{Event, Input, Session, Sink};
-use transcriber::store::clock;
+use transcriber::store::{clock, private_file};
 
 const USAGE: &str = "usage: transcriber-cli [seconds | --replay mic.wav system.wav [--timeline out.jsonl] | --report timeline.jsonl...]";
 const BROWSER_SHOWS_A_PAGE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
@@ -64,7 +64,7 @@ fn main() -> Result<(), String> {
         [flag, mic, system, rest @ ..] if flag == "--replay" => {
             let timeline = match rest {
                 [] => None,
-                [flag, path] if flag == "--timeline" => Some(std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?),
+                [flag, path] if flag == "--timeline" => Some(private_file(path.as_ref()).map_err(|e| format!("{path}: {e}"))?),
                 _ => return Err(USAGE.into()),
             };
             let longest = capture::wav_seconds(mic.as_ref())?.max(capture::wav_seconds(system.as_ref())?);
