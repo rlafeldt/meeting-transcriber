@@ -66,6 +66,11 @@ enough. The call has to be the tab in front in its window. In Chrome, while a Me
 recording, Transcriber asks Chrome to describe its pages the way it does for a screen reader, and turns that off again
 when the recording stops. It was tested in English with two people in the call.
 
+Microsoft Teams (the desktop app) works like Meet: names are read while the Participants pane is open, people waiting
+in the lobby are left out, and Teams is asked to describe its window the same way Chrome is. Which participant is you
+comes from your own video tile, which Teams labels in English only. It was tested with a call in its own window and
+two people in it.
+
 ## Claude desktop
 
 Add to `~/Library/Application Support/Claude/claude_desktop_config.json` and restart Claude:

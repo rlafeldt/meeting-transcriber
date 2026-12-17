@@ -18,6 +18,7 @@ const ANSWER_WITHIN_S: f32 = 1.0;
 const LONGEST_TEXT_SHOWN: usize = 90;
 const WEB_PAGE: &str = "AXWebArea";
 const WEB_CONTENT_SHOWN: &str = "AXEnhancedUserInterface";
+const IDENTIFIER_IN_A_PAGE: &str = "AXDOMIdentifier";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Element {
@@ -85,19 +86,25 @@ pub struct Windows {
     pub cut_short: bool,
 }
 
-pub fn of_app(bundle_id: &str, depth_inside: impl Fn(&Element) -> usize) -> Windows {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Identifiers {
+    OfTheApp,
+    AlsoOfItsPages,
+}
+
+pub fn of_app(bundle_id: &str, identifiers: Identifiers, depth_inside: impl Fn(&Element) -> usize) -> Windows {
     let running = running(bundle_id);
     if running.is_empty() || !may_read(true) {
         return Windows::default();
     }
     expect_answers_soon();
-    let mut reader = Reader { read: 0, until: Instant::now() + LONGEST_READ };
+    let mut reader = Reader { read: 0, until: Instant::now() + LONGEST_READ, identifiers };
     let mut windows = Vec::new();
     for pid in running {
         for window in reader.listed(&app(pid), "AXWindows") {
-            let mut element = reader.labels(&window);
+            let mut element = reader.labels(&window, false);
             let depth = depth_inside(&element);
-            element.children = reader.children(&window, depth);
+            element.children = reader.children(&window, depth, false);
             windows.push(element);
         }
     }
@@ -166,24 +173,29 @@ fn running(bundle_id: &str) -> Vec<i32> {
 struct Reader {
     read: usize,
     until: Instant,
+    identifiers: Identifiers,
 }
 
 impl Reader {
-    fn labels(&mut self, element: &CFType) -> Element {
+    fn labels(&mut self, element: &CFType, in_a_page: bool) -> Element {
         self.read += 1;
         let role = self.text(element, "AXRole");
+        let mut identifier = self.text(element, "AXIdentifier");
+        if identifier.is_empty() && in_a_page && self.identifiers == Identifiers::AlsoOfItsPages {
+            identifier = self.text(element, IDENTIFIER_IN_A_PAGE);
+        }
         Element {
             url: if role == WEB_PAGE { self.url(element) } else { String::new() },
             role,
             title: self.text(element, "AXTitle"),
             value: self.text(element, "AXValue"),
             description: self.text(element, "AXDescription"),
-            identifier: self.text(element, "AXIdentifier"),
+            identifier,
             children: Vec::new(),
         }
     }
 
-    fn children(&mut self, element: &CFType, depth: usize) -> Vec<Element> {
+    fn children(&mut self, element: &CFType, depth: usize, in_a_page: bool) -> Vec<Element> {
         let mut children = Vec::new();
         if depth == 0 {
             return children;
@@ -192,9 +204,9 @@ impl Reader {
             if self.read >= MOST_ELEMENTS {
                 break;
             }
-            let mut found = self.labels(&child);
+            let mut found = self.labels(&child, in_a_page);
             if found.role != "AXApplication" {
-                found.children = self.children(&child, depth - 1);
+                found.children = self.children(&child, depth - 1, in_a_page || found.role == WEB_PAGE);
             }
             children.push(found);
         }

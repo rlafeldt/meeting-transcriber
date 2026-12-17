@@ -1,4 +1,4 @@
-use crate::windows::{self, Element, WebContent};
+use crate::windows::{self, Element, Identifiers, WebContent};
 
 pub const ZOOM: &str = "us.zoom.xos";
 const ZOOM_MEETING_WINDOW: &str = "zm.meeting.window.main";
@@ -18,6 +18,15 @@ const MEET_COUNT: &str = "Contributors ";
 const MEET_ME: &str = "(You)";
 const DEPTH_OF_A_WEB_PAGE: usize = 40;
 
+pub const TEAMS: &str = "com.microsoft.teams2";
+const TEAMS_LEAVE: &str = "hangup-button";
+const DEPTH_OF_THE_TEAMS_LEAVE_BUTTON: usize = 18;
+const TEAMS_SECTION: &str = "roster-title-section-";
+const TEAMS_JOINED: &str = "roster-title-section-2";
+const TEAMS_ROW: &str = "calling-roster-item-";
+const TEAMS_NAME: &str = "roster-avatar-img-";
+const TEAMS_MY_TILE: &str = "Myself video, ";
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reading {
     pub others: Vec<String>,
@@ -34,7 +43,22 @@ pub struct Meetings {
 impl Meetings {
     pub fn read(&mut self, my_name: &str) -> Option<Reading> {
         self.waiting_for_a_page = false;
-        zoom_now(my_name).or_else(|| MEET_BROWSERS.iter().find_map(|browser| self.meet_in(browser)))
+        zoom_now(my_name).or_else(|| MEET_BROWSERS.iter().find_map(|browser| self.meet_in(browser))).or_else(|| self.teams_now())
+    }
+
+    fn teams_now(&mut self) -> Option<Reading> {
+        let in_a_call = |window: &&Element| window.all().iter().any(|element| element.identifier == TEAMS_LEAVE);
+        let glance = windows::of_app(TEAMS, Identifiers::AlsoOfItsPages, |_| DEPTH_OF_THE_TEAMS_LEAVE_BUTTON);
+        if glance.windows.is_empty() {
+            return None;
+        }
+        self.waiting_for_a_page |= self.web.show(TEAMS);
+        let call = glance.windows.iter().find(in_a_call)?.title.clone();
+        let read = windows::of_app(TEAMS, Identifiers::AlsoOfItsPages, |window| if window.title == call { DEPTH_OF_A_WEB_PAGE } else { 0 });
+        if read.cut_short {
+            return None;
+        }
+        teams(&read.windows)
     }
 
     pub fn is_waiting_for_a_page(&self) -> bool {
@@ -43,7 +67,7 @@ impl Meetings {
 
     fn meet_in(&mut self, browser: &str) -> Option<Reading> {
         let shows_meet = |window: &Element| window.title.starts_with(MEET_WINDOW);
-        let read = windows::of_app(browser, |window| if shows_meet(window) { DEPTH_OF_A_WEB_PAGE } else { 0 });
+        let read = windows::of_app(browser, Identifiers::OfTheApp, |window| if shows_meet(window) { DEPTH_OF_A_WEB_PAGE } else { 0 });
         if !read.windows.iter().any(shows_meet) {
             return None;
         }
@@ -57,13 +81,13 @@ impl Meetings {
     }
 }
 
-pub fn shows_pages_only_when_asked(browser: &str) -> bool {
-    browser == CHROME
+pub fn shows_pages_only_when_asked(app: &str) -> bool {
+    app == CHROME || app == TEAMS
 }
 
 fn zoom_now(my_name: &str) -> Option<Reading> {
     let depth = |window: &Element| if window.identifier == ZOOM_MEETING_WINDOW { DEPTH_OF_A_MEETING_WINDOW } else { 1 };
-    let read = windows::of_app(ZOOM, depth);
+    let read = windows::of_app(ZOOM, Identifiers::OfTheApp, depth);
     if read.cut_short {
         return None;
     }
@@ -77,6 +101,39 @@ pub fn meet(windows: &[Element]) -> Option<Reading> {
     let counted = on_meet.iter().find_map(|element| element.title.strip_prefix(MEET_COUNT).filter(|_| element.role == "AXButton")?.parse::<usize>().ok());
     let the_app_says_which_one_is_me = listed.iter().filter(|(_, is_me)| *is_me).count() == 1;
     Some(Reading { others: others_among(&listed), the_app_says_which_one_is_me, people: Some(counted.unwrap_or(0).max(listed.len())) })
+}
+
+pub fn teams(windows: &[Element]) -> Option<Reading> {
+    let call = windows.iter().find(|window| window.all().iter().any(|element| element.identifier == TEAMS_LEAVE))?;
+    let inside = call.all();
+    let mut joined: Vec<&str> = Vec::new();
+    let mut counted = None;
+    let mut under_joined = false;
+    for row in inside.iter().filter(|element| element.role == "AXRow") {
+        if let Some(section) = row.children.iter().find(|child| child.identifier.starts_with(TEAMS_SECTION)) {
+            under_joined = section.identifier == TEAMS_JOINED;
+            if under_joined {
+                counted = section.title.rsplit(|c: char| !c.is_ascii_digit()).find(|digits| !digits.is_empty()).and_then(|digits| digits.parse::<usize>().ok());
+            }
+        } else if under_joined && let Some(name) = row.children.iter().find(|child| child.identifier.starts_with(TEAMS_ROW)).and_then(teams_name) {
+            joined.push(name);
+        }
+    }
+    if joined.is_empty() {
+        return None;
+    }
+    let people = counted.unwrap_or(0).max(joined.len());
+    let my_tile = inside.iter().find_map(|element| element.title.strip_prefix(TEAMS_MY_TILE).filter(|_| element.role == "AXImage"));
+    let on_my_tile = |name: &&str| my_tile.is_some_and(|tile| tile.strip_prefix(*name).is_some_and(|rest| rest.starts_with(", ")));
+    let me = joined.iter().copied().filter(on_my_tile).max_by_key(|name| name.len()).or_else(|| joined.first().copied().filter(|_| people == 1));
+    let mine = me.and_then(|me| joined.iter().position(|name| *name == me));
+    let listed: Vec<(&str, bool)> = joined.iter().enumerate().map(|(at, name)| (*name, Some(at) == mine)).collect();
+    Some(Reading { others: others_among(&listed), the_app_says_which_one_is_me: me.is_some(), people: Some(people) })
+}
+
+fn teams_name(row: &Element) -> Option<&str> {
+    let named = row.children.iter().find(|child| child.identifier.starts_with(TEAMS_NAME))?;
+    named.children.iter().find(|child| child.role == "AXStaticText").map(|text| text.value.as_str()).filter(|name| !name.is_empty())
 }
 
 fn meet_listed(element: &Element) -> Option<(&str, bool)> {
@@ -430,6 +487,67 @@ mod tests {
     fn a_meet_call_with_the_people_panel_closed_reads_nothing() {
         let outline = format!("AXWindow  t=Meet - abc-defg-hij - Google Chrome\n AXWebArea  t=Meet - abc-defg-hij | u={MEET}\n  AXStaticText  v=Ana Lima\n  AXButton  t=Leave call\n");
         assert_eq!(meet(&from_outline(&outline)), None);
+    }
+
+    fn teams_call(my_tile: Option<&str>, sections: &[(&str, &str, &[&str])]) -> Vec<Element> {
+        let mut outline = String::from("AXWindow  t=Weekly | Acme\n AXWebArea  t=Weekly | Acme | u=https://teams.microsoft.com/v2/\n  AXButton  t=Leave | id=hangup-button\n");
+        if let Some(name) = my_tile {
+            outline += &format!("  AXImage  t=Myself video, {name}, Muted, Has context menu\n");
+        }
+        outline += "  AXMenuItem  t=Rui Sá, muted, Context menu is available\n   AXStaticText  v=Rui Sá\n";
+        if !sections.is_empty() {
+            outline += "  AXOutline  t=Attendees\n";
+        }
+        for (section, title, names) in sections {
+            outline += &format!("   AXRow  t={title}\n    AXGroup  t={title} | id={section}\n     AXStaticText  v={title}\n");
+            for name in *names {
+                outline += &format!("   AXRow  t={name}, Muted | id=menu1\n    AXGroup  t={name}, Muted | id=calling-roster-item-8:orgid:1\n     AXGroup  id=roster-avatar-img-8:orgid:1\n      AXStaticText  v={name}\n     AXImage  t=Muted | id=roster-mic-button-8:orgid:1\n");
+            }
+        }
+        outline += "AXWindow  t=Calendar | Acme\n AXWebArea  t=Calendar | Acme | u=https://teams.microsoft.com/v2/\n  AXButton  t=Teams\n";
+        from_outline(&outline)
+    }
+
+    const JOINED: &str = "roster-title-section-2";
+
+    #[test]
+    fn the_participants_pane_of_a_teams_call_says_who_joined_and_my_own_tile_says_which_one_is_me() {
+        let reading = teams(&teams_call(Some("Lima, Ana"), &[(JOINED, "In this meeting, 2 total", &["Lima, Ana", "Rui Sá"])])).unwrap();
+        assert_eq!(reading, Reading { others: names(&["Rui Sá"]), the_app_says_which_one_is_me: true, people: Some(2) });
+        let mut roster = Roster::default();
+        roster.saw(&reading);
+        assert_eq!(roster.only_other(), Some("Rui Sá"));
+    }
+
+    #[test]
+    fn someone_in_the_teams_lobby_has_not_joined() {
+        let sections: &[(&str, &str, &[&str])] = &[("roster-title-section-1", "Waiting in lobby, 1 total", &["Rui Sá"]), (JOINED, "In this meeting, 1 total", &["Lima, Ana"])];
+        let reading = teams(&teams_call(None, sections)).unwrap();
+        assert_eq!(reading, Reading { others: Vec::new(), the_app_says_which_one_is_me: true, people: Some(1) });
+    }
+
+    #[test]
+    fn without_my_own_tile_teams_does_not_say_which_one_is_me() {
+        let reading = teams(&teams_call(None, &[(JOINED, "In this meeting, 2 total", &["Lima, Ana", "Rui Sá"])])).unwrap();
+        assert_eq!(reading, Reading { others: names(&["Lima, Ana", "Rui Sá"]), the_app_says_which_one_is_me: false, people: Some(2) });
+    }
+
+    #[test]
+    fn someone_with_my_name_in_a_teams_call_is_still_the_other_side() {
+        let reading = teams(&teams_call(Some("Lima, Ana"), &[(JOINED, "In this meeting, 2 total", &["Lima, Ana", "Lima, Ana"])])).unwrap();
+        assert_eq!(reading, Reading { others: names(&["Lima, Ana"]), the_app_says_which_one_is_me: true, people: Some(2) });
+    }
+
+    #[test]
+    fn a_teams_list_that_shows_fewer_people_than_it_counts_is_a_group() {
+        let reading = teams(&teams_call(Some("Lima, Ana"), &[(JOINED, "In this meeting, 14 total", &["Lima, Ana", "Rui Sá"])])).unwrap();
+        assert_eq!(reading.people, Some(14));
+    }
+
+    #[test]
+    fn a_teams_call_with_the_participants_pane_closed_reads_nothing() {
+        assert_eq!(teams(&teams_call(Some("Lima, Ana"), &[])), None);
+        assert_eq!(teams(&from_outline("AXWindow  t=Calendar | Acme\n AXWebArea  t=Calendar | Acme\n  AXButton  t=Teams\n")), None);
     }
 
     #[test]
