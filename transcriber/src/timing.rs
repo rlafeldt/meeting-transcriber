@@ -19,6 +19,7 @@ pub struct Seen {
     pub waited_s: f32,
     pub busy_s: f32,
     pub draft: String,
+    pub stopped: bool,
 }
 
 pub fn read(timeline: &str) -> Result<Vec<Seen>, String> {
@@ -75,10 +76,18 @@ pub struct Timing {
     pub drafts_after_settled: usize,
     pub drafts_anchored: usize,
     pub drafts_cut: usize,
+    pub final_waited_for_the_model_s: Vec<f32>,
+    pub final_waited_behind_a_stopped_draft_s: Vec<f32>,
+    pub drafts_stopped_of_asked: BTreeMap<String, (usize, usize)>,
+    pub most_drafts_stopped_in_a_row: usize,
 }
 
 fn sentence_of(id: &str) -> String {
     id.splitn(3, '-').take(2).collect::<Vec<_>>().join("-")
+}
+
+fn track_of(id: &str) -> &str {
+    id.split('-').next().unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -92,16 +101,34 @@ impl Timing {
     pub fn measure(mut self, timeline: &[Seen]) -> Self {
         self.replay_s += timeline.iter().map(|seen| seen.at).fold(0.0, f32::max);
         let mut sentences: BTreeMap<String, Sentence> = BTreeMap::new();
+        let mut stopped_in_a_row: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut last_draft_stopped = false;
         for seen in timeline {
             match seen.kind.as_str() {
                 "heard" if seen.partial => {
                     self.draft_calls += seen.calls;
                     self.draft_busy_s += seen.busy_s;
-                    sentences.entry(sentence_of(&seen.id)).or_default().draft_jobs.push(seen);
+                    let (stopped, asked) = self.drafts_stopped_of_asked.entry(track_of(&seen.id).to_string()).or_default();
+                    *asked += 1;
+                    let in_a_row = stopped_in_a_row.entry(track_of(&seen.id)).or_default();
+                    if seen.stopped {
+                        *stopped += 1;
+                        *in_a_row += 1;
+                        self.most_drafts_stopped_in_a_row = self.most_drafts_stopped_in_a_row.max(*in_a_row);
+                    } else {
+                        *in_a_row = 0;
+                        sentences.entry(sentence_of(&seen.id)).or_default().draft_jobs.push(seen);
+                    }
+                    last_draft_stopped = seen.stopped;
                 }
                 "heard" => {
                     self.final_calls += seen.calls;
                     self.final_busy_s += seen.busy_s;
+                    self.final_waited_for_the_model_s.push(seen.waited_s);
+                    if last_draft_stopped {
+                        self.final_waited_behind_a_stopped_draft_s.push(seen.waited_s);
+                    }
+                    last_draft_stopped = false;
                 }
                 "line" if !seen.text.is_empty() => {
                     let sentence = sentences.entry(sentence_of(&seen.id)).or_default();
@@ -202,6 +229,10 @@ pub fn report(timing: &Timing) -> String {
     let _ = writeln!(out, "first drafts sharing no word with their final: {}", share(timing.first_drafts_sharing_no_word_with_the_final, with_draft));
     let _ = writeln!(out, "gap between drafts s: {}", spread(&timing.draft_gap_s));
     let _ = writeln!(out, "sentence end to final s: {}", spread(&timing.final_late_s));
+    let _ = writeln!(out, "  finals waited for the model s: {}", spread(&timing.final_waited_for_the_model_s));
+    let _ = writeln!(out, "  of which behind a stopped draft s: {}", spread(&timing.final_waited_behind_a_stopped_draft_s));
+    let stopped: Vec<String> = timing.drafts_stopped_of_asked.iter().map(|(track, (stopped, asked))| format!("{track} {}", share(*stopped, *asked))).collect();
+    let _ = writeln!(out, "drafts stopped for a final: {} (most in a row on one track {})", stopped.join(", "), timing.most_drafts_stopped_in_a_row);
     let _ = writeln!(out, "settled words a later shown draft changed: {}", share(timing.settled_words_a_draft_changed, timing.settled_words));
     let not_beginning = timing.drafts_anchored + timing.drafts_cut;
     let _ = writeln!(out, "drafts not beginning with the settled words: {} (anchor placed {}, cut {})", share(not_beginning, timing.drafts_after_settled), timing.drafts_anchored, timing.drafts_cut);
@@ -230,10 +261,43 @@ mod tests {
     #[test]
     fn the_events_a_replay_writes_are_the_ones_the_report_reads() {
         let line = |partial, text: &str| Event::Line { id: "system-1".into(), track: Track::System, speaker: "Ana Lima".into(), start_s: 1.0, end_s: 3.0, text: text.into(), partial };
-        let heard = Event::Heard { id: "system-1".into(), track: Track::System, partial: false, start_s: 1.0, draft: String::new(), calls: 1, waited_s: 0.1, busy_s: 0.5 };
-        let timeline = [line(true, "Bom"), heard, line(false, "Bom dia.")].iter().map(|event| serde_json::to_string(event).unwrap()).collect::<Vec<_>>().join("\n");
+        let heard = |partial, stopped| Event::Heard { id: "system-1".into(), track: Track::System, partial, start_s: 1.0, draft: String::new(), calls: 1, waited_s: 0.1, busy_s: 0.5, stopped };
+        let timeline = [line(true, "Bom"), heard(true, true), heard(false, false), line(false, "Bom dia.")].iter().map(|event| serde_json::to_string(event).unwrap()).collect::<Vec<_>>().join("\n");
         let timing = Timing::default().measure(&read(&timeline).unwrap());
         assert_eq!((timing.sentences, timing.sentences_without_draft, timing.final_calls), (1, 0, 1));
+        assert_eq!(timing.drafts_stopped_of_asked["system"], (1, 1));
+    }
+
+    #[test]
+    fn a_timeline_from_before_drafts_could_be_stopped_reads_as_none_stopped() {
+        let timeline = r#"{"at":1.0,"type":"heard","id":"mic-1","partial":true,"calls":1}"#;
+        assert_eq!(Timing::default().measure(&read(timeline).unwrap()).drafts_stopped_of_asked["mic"], (0, 1));
+    }
+
+    #[test]
+    fn a_final_queued_while_a_draft_ran_is_timed_from_queued_to_the_model_being_free() {
+        let heard = |id: &str, partial, stopped, waited_s| Seen { at: 5.0, kind: "heard".into(), id: id.into(), partial, stopped, waited_s, ..Seen::default() };
+        let timeline = [
+            heard("mic-1", true, true, 0.0),
+            heard("system-1", false, false, 0.2),
+            heard("mic-1", true, true, 0.0),
+            heard("mic-1", true, true, 0.0),
+            heard("system-2", false, false, 0.1),
+            heard("mic-1", true, false, 0.0),
+            heard("system-3", false, false, 0.6),
+        ];
+        let timing = Timing::default().measure(&timeline);
+        assert_eq!(timing.final_waited_for_the_model_s, [0.2, 0.1, 0.6]);
+        assert_eq!(timing.final_waited_behind_a_stopped_draft_s, [0.2, 0.1]);
+        assert_eq!((timing.drafts_stopped_of_asked["mic"], timing.most_drafts_stopped_in_a_row), ((3, 4), 3));
+        assert!(report(&timing).contains("drafts stopped for a final: mic 3 of 4 (most in a row on one track 3)"));
+    }
+
+    #[test]
+    fn a_stopped_draft_is_not_taken_for_the_job_behind_the_first_shown_draft() {
+        let job = |at, stopped, waited_s| Seen { at, kind: "heard".into(), id: "system-1".into(), partial: true, calls: 1, stopped, waited_s, ..Seen::default() };
+        let timing = Timing::default().measure(&[job(2.3, true, 0.9), draft(2.5, "Bom"), job(2.6, false, 0.3), final_line(6.0, "system-1", 5.2, "Bom dia.")]);
+        assert_eq!(timing.first_draft_waited_for_the_model_s, [0.3]);
     }
 
     #[test]
