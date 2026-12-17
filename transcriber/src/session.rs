@@ -359,7 +359,7 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         if job.partial {
             match hear(&job.samples, job.speech_s) {
                 Ok(text) => {
-                    let shown = agreements[job.track.index()].show(&line_id(&job, 0), job.start_s, &text);
+                    let shown = agreements[job.track.index()].show(job.id, job.start_s, &text);
                     shared.show_preview(&job, shown)
                 }
                 Err(e) => shared.notice(e),

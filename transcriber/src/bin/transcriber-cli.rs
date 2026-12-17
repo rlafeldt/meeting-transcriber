@@ -52,12 +52,12 @@ fn main() -> Result<(), String> {
     if let [flag, timelines @ ..] = args.as_slice()
         && flag == "--report"
     {
-        let mut runs = Vec::new();
+        let mut pooled = timing::Timing::default();
         for path in timelines {
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            runs.push(timing::measure(&timing::read(&text).map_err(|e| format!("{path}: {e}"))?));
+            pooled = pooled.measure(&timing::read(&text).map_err(|e| format!("{path}: {e}"))?);
         }
-        print!("{}", timing::report(&timing::pooled(&runs)));
+        print!("{}", timing::report(&pooled));
         return Ok(());
     }
     let (input, seconds, timeline) = match args.as_slice() {
@@ -117,7 +117,7 @@ impl Timeline {
     fn write(&self, record: &impl serde::Serialize) {
         let stamped = Stamped { at: self.began.elapsed().as_secs_f32(), record };
         if let Ok(line) = serde_json::to_string(&stamped)
-            && let Err(e) = self.file.lock().unwrap().write_all(format!("{line}\n").as_bytes())
+            && let Err(e) = writeln!(self.file.lock().unwrap(), "{line}")
         {
             eprintln!("notice: the timeline could not be written ({e})");
         }

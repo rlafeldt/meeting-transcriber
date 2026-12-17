@@ -1,11 +1,11 @@
-const STAYS_THE_SAME: f32 = 0.9;
-const USUAL_LANGUAGE: f32 = 0.9;
 use crate::Track;
 
+const STAYS_THE_SAME: f32 = 0.9;
+const USUAL_LANGUAGE: f32 = 0.9;
 const DOUBT: f32 = 0.03;
 const ENOUGH_TO_JUDGE_S: f32 = 1.5;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CallLanguage {
     belief: Vec<f32>,
 }
@@ -29,11 +29,11 @@ impl CallLanguage {
         chosen
     }
 
-    pub fn likeliest(&self) -> usize {
+    fn likeliest(&self) -> usize {
         (0..self.belief.len()).max_by(|a, b| self.belief[*a].total_cmp(&self.belief[*b])).unwrap_or(0)
     }
 
-    pub fn after(&self, sounds_like: &[f32], speech_s: f32) -> Self {
+    fn after(&self, sounds_like: &[f32], speech_s: f32) -> Self {
         let others = self.belief.len().saturating_sub(1).max(1) as f32;
         let weight = (speech_s / ENOUGH_TO_JUDGE_S).min(1.0);
         let mut belief: Vec<f32> = self

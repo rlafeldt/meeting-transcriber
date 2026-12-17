@@ -57,11 +57,8 @@ pub fn decide(speech: &[Speech], buffered: f32, tuning: &Tuning) -> Decision {
     }
     let mut talking_since = last.start;
     if still_talking
-        && let Some(turn) = finalize.last().copied()
-        && last.start - turn.end < tuning.same_turn_gap
-        && buffered - turn.start <= tuning.longest_sentence
+        && let Some(turn) = finalize.pop_if(|turn| last.start - turn.end < tuning.same_turn_gap && buffered - turn.start <= tuning.longest_sentence)
     {
-        finalize.pop();
         talking_since = turn.start;
     }
     let ongoing_from = (still_talking && buffered - talking_since >= tuning.partial_min_speech).then_some(talking_since);
