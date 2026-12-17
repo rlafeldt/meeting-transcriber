@@ -18,7 +18,7 @@ impl Default for Tuning {
         Self {
             end_silence: 0.6,
             keep_when_silent: 0.5,
-            partial_min_speech: 1.0,
+            partial_min_speech: 0.7,
             longest_sentence: 20.0,
             same_turn_gap: 0.8,
         }
@@ -151,14 +151,14 @@ mod tests {
     }
 
     #[test]
-    fn a_second_of_speech_gets_a_draft() {
-        let d = decide(&[s(0.2, 1.2)], 1.25, &Tuning::default());
+    fn seven_tenths_of_a_second_of_speech_get_a_preview() {
+        let d = decide(&[s(0.2, 0.9)], 0.95, &Tuning::default());
         assert_eq!(d.ongoing_from, Some(0.2));
     }
 
     #[test]
     fn a_just_started_word_gets_no_preview() {
-        let d = decide(&[s(0.2, 0.9)], 1.0, &Tuning::default());
+        let d = decide(&[s(0.2, 0.7)], 0.8, &Tuning::default());
         assert_eq!(d.ongoing_from, None);
     }
 }
