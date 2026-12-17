@@ -484,6 +484,7 @@ struct TrackWorker {
     realign: bool,
     last_analysis: Instant,
     last_preview: Option<(u64, Instant)>,
+    last_held: Option<(u64, Instant)>,
     last_level: Instant,
     last_header_flush: Instant,
 }
@@ -515,6 +516,7 @@ impl TrackWorker {
             realign: true,
             last_analysis: now,
             last_preview: None,
+            last_held: None,
             last_level: now,
             last_header_flush: now,
         }
@@ -631,7 +633,7 @@ impl TrackWorker {
         let tuning = Tuning::default();
         let decision = decide(&speech, buffered, &tuning);
         let draft_held = decision.ongoing_from.is_none()
-            && decide(&speech, buffered, &Tuning { draft_pause: f32::INFINITY, ..tuning }).ongoing_from.is_some();
+            && decide(&speech, buffered, &Tuning { open_segment_gap: f32::INFINITY, ..tuning }).ongoing_from.is_some();
         self.submit_finished(&decision.finalize);
         let due = preview_due(self.last_preview, self.next_id, Instant::now());
         if let Some(from) = decision.ongoing_from
@@ -639,7 +641,8 @@ impl TrackWorker {
         {
             self.last_preview = Some((self.next_id, Instant::now()));
             self.submit(from, buffered, true);
-        } else if draft_held && due {
+        } else if draft_held && preview_due([self.last_preview, self.last_held].into_iter().flatten().max_by_key(|(_, at)| *at), self.next_id, Instant::now()) {
+            self.last_held = Some((self.next_id, Instant::now()));
             (self.shared.sink)(Event::DraftHeld { id: format!("{}-{}", self.track.file_tag(), self.next_id), track: self.track });
         }
         self.drop_front((decision.drop_before * RATE) as usize);

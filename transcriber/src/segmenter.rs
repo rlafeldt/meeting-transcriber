@@ -9,7 +9,7 @@ pub struct Tuning {
     pub end_silence: f32,
     pub keep_when_silent: f32,
     pub partial_min_speech: f32,
-    pub draft_pause: f32,
+    pub open_segment_gap: f32,
     pub longest_sentence: f32,
     pub same_turn_gap: f32,
 }
@@ -20,7 +20,7 @@ impl Default for Tuning {
             end_silence: 0.6,
             keep_when_silent: 0.5,
             partial_min_speech: 0.7,
-            draft_pause: 0.3,
+            open_segment_gap: 0.2,
             longest_sentence: 20.0,
             same_turn_gap: 0.8,
         }
@@ -63,8 +63,8 @@ pub fn decide(speech: &[Speech], buffered: f32, tuning: &Tuning) -> Decision {
     {
         talking_since = turn.start;
     }
-    let paused = buffered - last.end >= tuning.draft_pause;
-    let ongoing_from = (still_talking && !paused && buffered - talking_since >= tuning.partial_min_speech).then_some(talking_since);
+    let segment_closed = buffered - last.end > tuning.open_segment_gap;
+    let ongoing_from = (still_talking && !segment_closed && buffered - talking_since >= tuning.partial_min_speech).then_some(talking_since);
     let drop_before = finalize.last().map_or(0.0, |turn| turn.end);
     Decision { finalize, drop_before, ongoing_from }
 }
@@ -157,20 +157,20 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_is_asked_two_tenths_into_a_pause_but_not_four_tenths_into_it() {
-        assert_eq!(decide(&[s(0.2, 2.0)], 2.2, &Tuning::default()).ongoing_from, Some(0.2));
-        assert_eq!(decide(&[s(0.2, 2.0)], 2.4, &Tuning::default()).ongoing_from, None);
+    fn a_draft_is_asked_while_the_speech_detectors_segment_is_open_but_not_once_it_has_closed_it() {
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.003, &Tuning::default()).ongoing_from, Some(0.2));
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.35, &Tuning::default()).ongoing_from, None);
     }
 
     #[test]
-    fn a_sentence_with_no_draft_in_its_pause_is_still_finalized_after_six_tenths() {
-        assert_eq!(decide(&[s(0.2, 2.0)], 2.4, &Tuning::default()).finalize, []);
+    fn a_sentence_whose_segment_has_closed_is_still_finalized_after_six_tenths_of_silence() {
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.35, &Tuning::default()).finalize, []);
         assert_eq!(decide(&[s(0.2, 2.0)], 2.65, &Tuning::default()).finalize, [s(0.2, 2.0)]);
     }
 
     #[test]
-    fn a_speaker_who_resumes_after_four_tenths_gets_drafts_again() {
-        let d = decide(&[s(0.2, 2.0), s(2.4, 3.0)], 3.05, &Tuning::default());
+    fn a_speaker_who_resumes_after_the_segment_closed_gets_drafts_again() {
+        let d = decide(&[s(0.2, 2.0), s(2.45, 3.0)], 3.0, &Tuning::default());
         assert_eq!((d.finalize, d.ongoing_from), (Vec::new(), Some(0.2)));
     }
 
