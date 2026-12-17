@@ -75,22 +75,14 @@ fn main() -> Result<(), String> {
     };
     let config = Config::load()?;
     let engine = Arc::new(LazyEngine::new(config.model.clone()));
-    let began = Instant::now();
-    let timeline = timeline.map(Mutex::new);
-    let stamp = move |event: &Event| {
-        if let Some(timeline) = &timeline
+    let timeline = timeline.map(|file| Arc::new(Timeline { began: Instant::now(), file: Mutex::new(file) }));
+    let stamped = timeline.clone();
+    let sink: Sink = Arc::new(move |event| {
+        if let Some(timeline) = &stamped
             && matches!(event, Event::Line { .. } | Event::Heard { .. })
         {
-            let stamped = Stamped { at: began.elapsed().as_secs_f32(), event };
-            if let Ok(line) = serde_json::to_string(&stamped)
-                && let Err(e) = timeline.lock().unwrap().write_all(format!("{line}\n").as_bytes())
-            {
-                eprintln!("notice: the timeline could not be written ({e})");
-            }
+            timeline.write(&event);
         }
-    };
-    let sink: Sink = Arc::new(move |event| {
-        stamp(&event);
         match event {
             Event::Line { speaker, start_s, text, partial: false, .. } if !text.is_empty() => {
                 println!("[{}] {speaker}: {text}", clock(start_s))
@@ -109,13 +101,32 @@ fn main() -> Result<(), String> {
         }
     }
     let summary = session.stop()?.summary();
+    if let Some(timeline) = &timeline {
+        timeline.write(&serde_json::json!({ "type": "stopped" }));
+    }
     println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
     Ok(())
 }
 
+struct Timeline {
+    began: Instant,
+    file: Mutex<std::fs::File>,
+}
+
+impl Timeline {
+    fn write(&self, record: &impl serde::Serialize) {
+        let stamped = Stamped { at: self.began.elapsed().as_secs_f32(), record };
+        if let Ok(line) = serde_json::to_string(&stamped)
+            && let Err(e) = self.file.lock().unwrap().write_all(format!("{line}\n").as_bytes())
+        {
+            eprintln!("notice: the timeline could not be written ({e})");
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
-struct Stamped<'a> {
+struct Stamped<'a, T> {
     at: f32,
     #[serde(flatten)]
-    event: &'a Event,
+    record: &'a T,
 }

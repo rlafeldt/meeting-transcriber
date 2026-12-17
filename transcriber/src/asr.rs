@@ -144,6 +144,7 @@ pub struct Job {
 struct Waiting {
     finals: VecDeque<Job>,
     previews: [Option<Job>; 2],
+    next_preview_track: usize,
     closed: bool,
 }
 
@@ -180,7 +181,9 @@ impl JobQueue {
             if waiting.closed {
                 return None;
             }
-            if let Some(job) = waiting.previews.iter_mut().find_map(Option::take) {
+            let first = waiting.next_preview_track;
+            if let Some(job) = [first, 1 - first].into_iter().find_map(|slot| waiting.previews[slot].take()) {
+                waiting.next_preview_track = 1 - job.track.index();
                 return Some(job);
             }
             waiting = self.wake.wait(waiting).unwrap();
@@ -222,6 +225,17 @@ mod tests {
         queue.push(job(Track::Mic, 1, true));
         queue.push(job(Track::Mic, 2, true));
         assert_eq!(queue.next().map(|j| j.id), Some(2));
+    }
+
+    #[test]
+    fn a_track_gets_its_preview_while_the_other_keeps_sending_newer_ones() {
+        let queue = JobQueue::default();
+        queue.push(job(Track::Mic, 1, true));
+        queue.push(job(Track::System, 1, true));
+        assert_eq!(queue.next().map(|j| (j.track, j.id)), Some((Track::Mic, 1)));
+        queue.push(job(Track::Mic, 2, true));
+        assert_eq!(queue.next().map(|j| (j.track, j.id)), Some((Track::System, 1)));
+        assert_eq!(queue.next().map(|j| (j.track, j.id)), Some((Track::Mic, 2)));
     }
 
     #[test]

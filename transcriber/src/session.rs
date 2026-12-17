@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams, WhisperVadParams};
 
+use crate::agreement::Agreement;
 use crate::asr::{Job, JobQueue, LazyEngine, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
@@ -24,7 +25,7 @@ use crate::{RATE, SAMPLE_RATE, Track};
 
 pub const SENTENCE_PADDING: f32 = 0.15;
 const ANALYSIS_INTERVAL: Duration = Duration::from_millis(400);
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(2500);
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(1000);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(150);
 const HEADER_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const SOUND_CHECK_AFTER: Duration = Duration::from_secs(4);
@@ -342,6 +343,7 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
             None
         }
     };
+    let mut agreements: [Agreement; 2] = Default::default();
     let mut reader = TurnReader::load(&shared.config.turn_model, &shared.config.voice_model)
         .map_err(|e| shared.notice(format!("Speakers are not told apart: {e}")))
         .ok();
@@ -356,7 +358,10 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         };
         if job.partial {
             match hear(&job.samples, job.speech_s) {
-                Ok(text) => shared.show_preview(&job, text),
+                Ok(text) => {
+                    let shown = agreements[job.track.index()].show(&line_id(&job, 0), job.start_s, &text);
+                    shared.show_preview(&job, shown)
+                }
                 Err(e) => shared.notice(e),
             }
         } else {
@@ -419,6 +424,10 @@ fn keep_if_recorded(wav: &Path) -> bool {
     recorded
 }
 
+fn preview_due(last: Option<(u64, Instant)>, line: u64, now: Instant) -> bool {
+    last.is_none_or(|(previewed, at)| previewed != line || now.duration_since(at) >= PREVIEW_INTERVAL)
+}
+
 fn sound_problem(track: Track, receiving: bool, heard_signal: bool) -> Option<&'static str> {
     match (track, receiving, heard_signal) {
         (Track::Mic, false, _) => Some("Your microphone is not being recorded yet. If macOS is asking for access, choose Allow."),
@@ -445,7 +454,7 @@ struct TrackWorker {
     next_id: u64,
     realign: bool,
     last_analysis: Instant,
-    last_preview: Instant,
+    last_preview: Option<(u64, Instant)>,
     last_level: Instant,
     last_header_flush: Instant,
 }
@@ -476,7 +485,7 @@ impl TrackWorker {
             next_id: 1,
             realign: true,
             last_analysis: now,
-            last_preview: now,
+            last_preview: None,
             last_level: now,
             last_header_flush: now,
         }
@@ -593,9 +602,9 @@ impl TrackWorker {
         let decision = decide(&speech, buffered, &Tuning::default());
         self.submit_finished(&decision.finalize);
         if let Some(from) = decision.ongoing_from
-            && self.last_preview.elapsed() >= PREVIEW_INTERVAL
+            && preview_due(self.last_preview, self.next_id, Instant::now())
         {
-            self.last_preview = Instant::now();
+            self.last_preview = Some((self.next_id, Instant::now()));
             self.submit(from, buffered, true);
         }
         self.drop_front((decision.drop_before * RATE) as usize);
@@ -668,6 +677,15 @@ mod tests {
         assert!(sound_problem(Track::Mic, true, false).unwrap().contains("silence"));
         assert!(sound_problem(Track::Mic, false, false).unwrap().contains("Allow"));
         assert!(sound_problem(Track::System, false, false).unwrap().contains("Allow"));
+    }
+
+    #[test]
+    fn a_new_sentence_gets_its_first_preview_without_waiting_for_the_last_ones_timer() {
+        let shown = Instant::now();
+        assert!(!preview_due(Some((3, shown)), 3, shown + PREVIEW_INTERVAL / 2));
+        assert!(preview_due(Some((3, shown)), 3, shown + PREVIEW_INTERVAL));
+        assert!(preview_due(Some((3, shown)), 4, shown + PREVIEW_INTERVAL / 2));
+        assert!(preview_due(None, 1, shown));
     }
 
     struct Folder(PathBuf);

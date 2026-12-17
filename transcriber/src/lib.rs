@@ -1,3 +1,4 @@
+pub mod agreement;
 pub mod asr;
 pub mod capture;
 pub mod config;

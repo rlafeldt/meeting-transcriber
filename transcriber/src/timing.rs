@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use crate::agreement::comparable;
 use crate::session::SENTENCE_PADDING;
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -23,14 +24,11 @@ pub fn read(timeline: &str) -> Result<Vec<Seen>, String> {
     timeline.lines().filter(|line| !line.trim().is_empty()).map(|line| serde_json::from_str(line).map_err(|e| e.to_string())).collect()
 }
 
-pub fn words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
-        .filter(|word| !word.is_empty())
-        .collect()
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(comparable).filter(|word| !word.is_empty()).collect()
 }
 
-pub fn agreed(a: &[String], b: &[String]) -> usize {
+fn agreed(a: &[String], b: &[String]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 

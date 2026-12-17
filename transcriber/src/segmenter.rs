@@ -18,7 +18,7 @@ impl Default for Tuning {
         Self {
             end_silence: 0.6,
             keep_when_silent: 0.5,
-            partial_min_speech: 1.2,
+            partial_min_speech: 1.0,
             longest_sentence: 20.0,
             same_turn_gap: 0.8,
         }
@@ -125,7 +125,7 @@ mod tests {
     fn someone_who_keeps_running_on_is_still_cut_at_the_limit() {
         let d = decide(&[s(1.0, 20.5), s(20.9, 21.9)], 22.0, &Tuning::default());
         assert_eq!(d.finalize, [s(1.0, 20.5)]);
-        assert_eq!(d.ongoing_from, None);
+        assert_eq!(d.ongoing_from, Some(20.9));
     }
 
     #[test]
@@ -148,6 +148,12 @@ mod tests {
         assert_eq!(decide(&[s(0.2, 1.0), s(1.3, 2.0)], 2.0, &ended).finalize, [s(0.2, 2.0)]);
         assert_eq!(decide(&[s(1.0, 2.03)], 2.0, &ended).finalize, [s(1.0, 2.03)]);
         assert_eq!(decide(&[s(1.0, 30.0)], 30.0, &ended).ongoing_from, None);
+    }
+
+    #[test]
+    fn a_second_of_speech_gets_a_draft() {
+        let d = decide(&[s(0.2, 1.2)], 1.25, &Tuning::default());
+        assert_eq!(d.ongoing_from, Some(0.2));
     }
 
     #[test]
