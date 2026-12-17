@@ -52,17 +52,19 @@ impl CallLanguage {
 }
 
 #[derive(Debug, Default)]
-pub struct LineLanguages {
-    kept: [Option<(u64, usize)>; 2],
+pub struct TrackLanguages {
+    judged: [Option<usize>; 2],
 }
 
-impl LineLanguages {
-    pub fn kept(&self, track: Track, line: u64) -> Option<usize> {
-        self.kept[track.index()].filter(|(kept_for, _)| *kept_for == line).map(|(_, language)| language)
+impl TrackLanguages {
+    pub fn judged(&self, track: Track) -> Option<usize> {
+        self.judged[track.index()]
     }
 
-    pub fn heard(&mut self, track: Track, line: u64, language: usize, speech_s: f32) {
-        self.kept[track.index()] = (speech_s >= ENOUGH_TO_JUDGE_S).then_some((line, language));
+    pub fn heard(&mut self, track: Track, language: usize, speech_s: f32) {
+        if speech_s >= ENOUGH_TO_JUDGE_S {
+            self.judged[track.index()] = Some(language);
+        }
     }
 }
 
@@ -123,14 +125,22 @@ mod tests {
     }
 
     #[test]
-    fn a_lines_language_is_kept_once_it_had_enough_speech_to_judge() {
-        let mut lines = LineLanguages::default();
-        lines.heard(Track::Mic, 4, PT, 1.1);
-        assert_eq!(lines.kept(Track::Mic, 4), None);
-        lines.heard(Track::Mic, 4, PT, 2.0);
-        assert_eq!(lines.kept(Track::Mic, 4), Some(PT));
-        assert_eq!(lines.kept(Track::Mic, 5), None);
-        assert_eq!(lines.kept(Track::System, 4), None);
+    fn a_tracks_language_is_the_one_its_latest_piece_long_enough_to_judge_was_in() {
+        let mut tracks = TrackLanguages::default();
+        tracks.heard(Track::Mic, EN, 1.1);
+        assert_eq!(tracks.judged(Track::Mic), None);
+        tracks.heard(Track::Mic, PT, 2.0);
+        tracks.heard(Track::Mic, EN, 0.9);
+        assert_eq!(tracks.judged(Track::Mic), Some(PT));
+        assert_eq!(tracks.judged(Track::System), None);
+    }
+
+    #[test]
+    fn a_speaker_who_switches_language_gets_previews_in_it_from_their_next_long_sentence() {
+        let mut tracks = TrackLanguages::default();
+        tracks.heard(Track::System, PT, 4.0);
+        tracks.heard(Track::System, EN, 3.0);
+        assert_eq!(tracks.judged(Track::System), Some(EN));
     }
 
     #[test]

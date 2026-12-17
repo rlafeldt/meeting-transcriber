@@ -6,7 +6,7 @@ use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 
-use crate::language::{CallLanguage, LineLanguages};
+use crate::language::{CallLanguage, TrackLanguages};
 use crate::{RATE, SAMPLE_RATE, Track, config::Config};
 
 const SHORTEST_INPUT: usize = (SAMPLE_RATE as usize * 11) / 10;
@@ -43,7 +43,7 @@ impl Engine {
             state,
             languages: config.languages.clone(),
             call_language: CallLanguage::new(config.languages.len()),
-            previewed_lines: LineLanguages::default(),
+            tracks: TrackLanguages::default(),
         })
     }
 }
@@ -71,11 +71,11 @@ pub struct Transcriber {
     state: WhisperState,
     languages: Vec<String>,
     call_language: CallLanguage,
-    previewed_lines: LineLanguages,
+    tracks: TrackLanguages,
 }
 
 impl Transcriber {
-    pub fn hear(&mut self, samples: &[f32], preview_of: Option<(Track, u64)>) -> Result<String, String> {
+    pub fn hear(&mut self, samples: &[f32], track: Track, preview: bool) -> Result<String, String> {
         let mut padded;
         let audio = if samples.len() < SHORTEST_INPUT {
             padded = samples.to_vec();
@@ -85,20 +85,14 @@ impl Transcriber {
             samples
         };
         let speech_s = samples.len() as f32 / RATE;
-        let chosen = match preview_of {
+        let chosen = match self.tracks.judged(track) {
             _ if self.languages.len() == 1 => 0,
-            Some((track, line)) => match self.previewed_lines.kept(track, line) {
-                Some(language) => language,
-                None => {
-                    let sounds_like = self.sounds_like(audio)?;
-                    let language = self.call_language.choose(&sounds_like, speech_s, true);
-                    self.previewed_lines.heard(track, line, language, speech_s);
-                    language
-                }
-            },
-            None => {
+            Some(language) if preview => language,
+            _ => {
                 let sounds_like = self.sounds_like(audio)?;
-                self.call_language.choose(&sounds_like, speech_s, false)
+                let language = self.call_language.choose(&sounds_like, speech_s, preview);
+                self.tracks.heard(track, language, speech_s);
+                language
             }
         };
         let language = self.languages[chosen].clone();

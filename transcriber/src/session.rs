@@ -353,7 +353,7 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         let mut calls = 0;
         let mut hear = |samples: &[f32], speech_s: f32| {
             calls += 1;
-            let text = transcriber.hear(samples, job.partial.then_some((job.track, job.id)))?;
+            let text = transcriber.hear(samples, job.track, job.partial)?;
             Ok::<_, String>(if fits_in(&text, speech_s) { text } else { String::new() })
         };
         if job.partial {
