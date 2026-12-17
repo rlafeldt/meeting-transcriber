@@ -368,9 +368,10 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         let began = Instant::now();
         let mut calls = 0;
         let mut draft = Outcome::Said(String::new());
+        let stoppable = stoppable(&job, &agreements[job.track.index()]);
         let mut hear = |samples: &[f32], speech_s: f32| {
             calls += 1;
-            Ok::<_, String>(match transcriber.hear(samples, job.track, job.partial)? {
+            Ok::<_, String>(match transcriber.hear(samples, job.track, job.partial, stoppable)? {
                 Outcome::Said(text) if !fits_in(&text, speech_s) => Outcome::Said(String::new()),
                 outcome => outcome,
             })
@@ -404,6 +405,10 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
             stopped,
         });
     }
+}
+
+fn stoppable(job: &Job, agreement: &Agreement) -> bool {
+    job.partial && agreement.shows_text(job.id, job.start_s)
 }
 
 fn follow_meeting(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
@@ -796,6 +801,46 @@ mod tests {
         assert_eq!(shared.show_draft(&mut agreement, &draft_job(), Ok(Outcome::StoppedForAFinal)), Outcome::StoppedForAFinal);
         assert_eq!(format!("{agreement:?}"), settled);
         assert_eq!(events.lock().unwrap().len(), shown);
+    }
+
+    fn draft_of(id: u64, start_s: f32) -> Job {
+        Job { id, start_s, ..draft_job() }
+    }
+
+    #[test]
+    fn a_lines_first_draft_runs_to_its_end_while_a_final_waits_but_its_second_draft_is_stopped() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        assert!(stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn a_new_lines_first_draft_is_again_not_stopped() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        assert!(!stoppable(&draft_of(2, 4.0), &agreement));
+        assert!(!stoppable(&draft_of(1, 2.0), &agreement));
+    }
+
+    #[test]
+    fn a_first_draft_that_came_back_empty_leaves_the_next_one_unstoppable_too() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(String::new())));
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::StoppedForAFinal));
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn a_final_is_never_stopped() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        assert!(!stoppable(&Job { partial: false, ..draft_of(1, 1.0) }, &agreement));
     }
 
     #[test]

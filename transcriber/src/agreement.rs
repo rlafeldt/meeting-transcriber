@@ -71,6 +71,10 @@ pub struct Agreement {
 }
 
 impl Agreement {
+    pub fn shows_text(&self, line: u64, start_s: f32) -> bool {
+        line == self.line && start_s == self.start_s && !self.previous.is_empty()
+    }
+
     pub fn show(&mut self, line: u64, start_s: f32, draft: &str) -> (String, Option<Fit>) {
         if line != self.line || start_s != self.start_s {
             *self = Self { line, start_s, ..Self::default() };

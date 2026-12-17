@@ -90,7 +90,7 @@ pub struct Transcriber {
 }
 
 impl Transcriber {
-    pub fn hear(&mut self, samples: &[f32], track: Track, preview: bool) -> Result<Outcome, String> {
+    pub fn hear(&mut self, samples: &[f32], track: Track, preview: bool, stoppable: bool) -> Result<Outcome, String> {
         let mut padded;
         let audio = if samples.len() < SHORTEST_INPUT {
             padded = samples.to_vec();
@@ -111,7 +111,7 @@ impl Transcriber {
             }
         };
         let language = self.languages[chosen].clone();
-        self.run(audio, &language, preview)
+        self.run(audio, &language, stoppable)
     }
 
     fn sounds_like(&mut self, audio: &[f32]) -> Result<Vec<f32>, String> {
