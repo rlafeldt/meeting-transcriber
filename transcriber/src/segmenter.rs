@@ -55,8 +55,16 @@ pub fn decide(speech: &[Speech], buffered: f32, tuning: &Tuning) -> Decision {
             _ => finalize.push(*part),
         }
     }
-    let ongoing_from = (still_talking && buffered - last.start >= tuning.partial_min_speech)
-        .then_some(last.start);
+    let mut talking_since = last.start;
+    if still_talking
+        && let Some(turn) = finalize.last().copied()
+        && last.start - turn.end < tuning.same_turn_gap
+        && buffered - turn.start <= tuning.longest_sentence
+    {
+        finalize.pop();
+        talking_since = turn.start;
+    }
+    let ongoing_from = (still_talking && buffered - talking_since >= tuning.partial_min_speech).then_some(talking_since);
     let drop_before = finalize.last().map_or(0.0, |turn| turn.end);
     Decision { finalize, drop_before, ongoing_from }
 }
@@ -97,6 +105,27 @@ mod tests {
         assert_eq!(d.finalize, [s(0.2, 3.0)]);
         assert_eq!(d.drop_before, 3.0);
         assert_eq!(d.ongoing_from, Some(4.0));
+    }
+
+    #[test]
+    fn a_sentence_that_runs_on_after_a_short_pause_waits_for_the_rest() {
+        let running_on = decide(&[s(0.2, 2.9), s(3.3, 4.5)], 4.6, &Tuning::default());
+        assert_eq!(running_on, Decision { finalize: Vec::new(), drop_before: 0.0, ongoing_from: Some(0.2) });
+        let paused = decide(&[s(0.2, 2.9), s(3.3, 4.5)], 5.3, &Tuning::default());
+        assert_eq!(paused.finalize, [s(0.2, 4.5)]);
+    }
+
+    #[test]
+    fn only_the_sentence_right_before_waits_for_what_is_being_said() {
+        let d = decide(&[s(0.2, 1.5), s(3.0, 5.0), s(5.4, 6.9)], 7.0, &Tuning::default());
+        assert_eq!(d, Decision { finalize: vec![s(0.2, 1.5)], drop_before: 1.5, ongoing_from: Some(3.0) });
+    }
+
+    #[test]
+    fn someone_who_keeps_running_on_is_still_cut_at_the_limit() {
+        let d = decide(&[s(1.0, 20.5), s(20.9, 21.9)], 22.0, &Tuning::default());
+        assert_eq!(d.finalize, [s(1.0, 20.5)]);
+        assert_eq!(d.ongoing_from, None);
     }
 
     #[test]
