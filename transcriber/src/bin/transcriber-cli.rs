@@ -36,7 +36,7 @@ fn main() -> Result<(), String> {
                 if meeting::shows_pages_only_when_asked(app) && web.show(app) {
                     std::thread::sleep(BROWSER_SHOWS_A_PAGE_AFTER);
                 }
-                let read = windows::of_app(app, windows::Identifiers::AlsoOfItsPages, |_| depth);
+                let read = windows::of_app(app, windows::Identifiers::AlsoOfItsPages, windows::deadline(), |_| depth);
                 read.windows.iter().for_each(|window| print!("{}", window.outline()));
                 if read.cut_short {
                     eprintln!("The windows were too large or too slow to read whole; this is the first part.");

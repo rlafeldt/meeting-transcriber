@@ -62,14 +62,14 @@ asks the first time). It was tested with Zoom in English. Without the permission
 
 Google Meet in Safari or Chrome is read the same way, but only while Meet's People panel is open: that list is where
 Meet says which participant is you and how many people are in the call. Opening the panel once during a call is
-enough. The call has to be the tab in front in its window. In Chrome, while a Meet call is on screen during a
-recording, Transcriber asks Chrome to describe its pages the way it does for a screen reader, and turns that off again
-when the recording stops. It was tested in English with two people in the call.
+enough. The call has to be the tab in front in its window. In Chrome, while a window titled like a Meet call is open
+during a recording, Transcriber asks Chrome to describe its pages the way it does for a screen reader, and turns that
+off again when that window closes or the recording stops. It was tested in English with two people in the call.
 
 Microsoft Teams (the desktop app) works like Meet: names are read while the Participants pane is open, people waiting
-in the lobby are left out, and Teams is asked to describe its window the same way Chrome is. Which participant is you
-comes from your own video tile, which Teams labels in English only. It was tested with a call in its own window and
-two people in it.
+in the lobby are left out, and Teams is asked to describe its windows the way Chrome is while it has a second window
+open (a call opens in its own). Which participant is you comes from your own video tile, which Teams labels in English
+only. It was tested with a call in its own window, two people in it and a third waiting in the lobby.
 
 ## Claude desktop
 

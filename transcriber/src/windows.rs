@@ -16,7 +16,7 @@ const MOST_ELEMENTS: usize = 2000;
 const LONGEST_READ: Duration = Duration::from_secs(2);
 const ANSWER_WITHIN_S: f32 = 1.0;
 const LONGEST_TEXT_SHOWN: usize = 90;
-const WEB_PAGE: &str = "AXWebArea";
+pub const WEB_PAGE: &str = "AXWebArea";
 const WEB_CONTENT_SHOWN: &str = "AXEnhancedUserInterface";
 const IDENTIFIER_IN_A_PAGE: &str = "AXDOMIdentifier";
 
@@ -92,28 +92,35 @@ pub enum Identifiers {
     AlsoOfItsPages,
 }
 
-pub fn of_app(bundle_id: &str, identifiers: Identifiers, depth_inside: impl Fn(&Element) -> usize) -> Windows {
+pub fn deadline() -> Instant {
+    Instant::now() + LONGEST_READ
+}
+
+pub fn of_app(bundle_id: &str, identifiers: Identifiers, until: Instant, depth_inside: impl Fn(&Element) -> usize) -> Windows {
     let running = running(bundle_id);
     if running.is_empty() || !may_read(true) {
         return Windows::default();
     }
     expect_answers_soon();
-    let mut reader = Reader { read: 0, until: Instant::now() + LONGEST_READ, identifiers };
+    let mut reader = Reader { read: 0, until, identifiers };
     let mut windows = Vec::new();
+    let mut a_window_was_too_large = false;
     for pid in running {
         for window in reader.listed(&app(pid), "AXWindows") {
+            reader.read = 0;
             let mut element = reader.labels(&window, false);
             let depth = depth_inside(&element);
             element.children = reader.children(&window, depth, false);
+            a_window_was_too_large |= reader.read >= MOST_ELEMENTS;
             windows.push(element);
         }
     }
-    Windows { windows, cut_short: reader.read >= MOST_ELEMENTS || Instant::now() >= reader.until }
+    Windows { windows, cut_short: a_window_was_too_large || Instant::now() >= reader.until }
 }
 
 #[derive(Debug, Default)]
 pub struct WebContent {
-    switched_on: Vec<i32>,
+    asked: Vec<(i32, String)>,
 }
 
 impl WebContent {
@@ -122,22 +129,33 @@ impl WebContent {
         let mut switched = false;
         for pid in running(bundle_id) {
             let app = app(pid);
-            if !self.switched_on.contains(&pid) && !shows_web_content(&app) {
+            if !self.asked.iter().any(|(asked, _)| *asked == pid) && !shows_web_content(&app) {
                 set_web_content_shown(&app, true);
-                if shows_web_content(&app) {
-                    self.switched_on.push(pid);
-                    switched = true;
-                }
+                self.asked.push((pid, bundle_id.to_string()));
+                switched |= shows_web_content(&app);
             }
         }
         switched
+    }
+
+    pub fn hide(&mut self, bundle_id: &str) {
+        if !self.asked.iter().any(|(_, asked)| asked == bundle_id) {
+            return;
+        }
+        let still_running = running(bundle_id);
+        for (pid, _) in self.asked.iter().filter(|(pid, asked)| asked == bundle_id && still_running.contains(pid)) {
+            set_web_content_shown(&app(*pid), false);
+        }
+        self.asked.retain(|(_, asked)| asked != bundle_id);
     }
 }
 
 impl Drop for WebContent {
     fn drop(&mut self) {
-        for pid in self.switched_on.drain(..) {
-            set_web_content_shown(&app(pid), false);
+        let mut apps: Vec<String> = self.asked.iter().map(|(_, bundle_id)| bundle_id.clone()).collect();
+        apps.dedup();
+        for bundle_id in apps {
+            self.hide(&bundle_id);
         }
     }
 }
