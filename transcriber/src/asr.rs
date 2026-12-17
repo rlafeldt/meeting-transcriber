@@ -81,15 +81,14 @@ impl Transcriber {
         } else {
             samples
         };
-        let mut language = self.call_language.clone();
-        if self.languages.len() > 1 && !(preview && language.heard_anything()) {
-            language = language.after(&self.sounds_like(audio)?, samples.len() as f32 / RATE);
-        }
-        let chosen = self.languages[language.likeliest()].clone();
-        if !preview {
-            self.call_language = language;
-        }
-        self.run(audio, &chosen)
+        let chosen = if self.languages.len() > 1 {
+            let sounds_like = self.sounds_like(audio)?;
+            self.call_language.choose(&sounds_like, samples.len() as f32 / RATE, preview)
+        } else {
+            self.call_language.likeliest()
+        };
+        let language = self.languages[chosen].clone();
+        self.run(audio, &language)
     }
 
     fn sounds_like(&mut self, audio: &[f32]) -> Result<Vec<f32>, String> {
