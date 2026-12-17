@@ -37,7 +37,7 @@ const LONGEST_REST_BETWEEN_MEETING_CHECKS: Duration = Duration::from_secs(20);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Line { id: String, track: Track, speaker: String, start_s: f32, end_s: f32, text: String, partial: bool },
-    Heard { id: String, track: Track, partial: bool, calls: usize, waited_s: f32, busy_s: f32 },
+    Heard { id: String, track: Track, partial: bool, start_s: f32, draft: String, calls: usize, waited_s: f32, busy_s: f32 },
     Speakers { relabels: Vec<Relabel>, unnamed: Vec<String> },
     Level { track: Track, level: f32 },
     Notice { message: String },
@@ -351,6 +351,7 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         let Some(transcriber) = transcriber.as_mut() else { continue };
         let began = Instant::now();
         let mut calls = 0;
+        let mut draft = String::new();
         let mut hear = |samples: &[f32], speech_s: f32| {
             calls += 1;
             let text = transcriber.hear(samples, job.track, job.partial)?;
@@ -359,8 +360,9 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         if job.partial {
             match hear(&job.samples, job.speech_s) {
                 Ok(text) => {
-                    let shown = agreements[job.track.index()].show(job.id, job.start_s, &text);
-                    shared.show_preview(&job, shown)
+                    let (shown, _) = agreements[job.track.index()].show(job.id, job.start_s, &text);
+                    shared.show_preview(&job, shown);
+                    draft = text;
                 }
                 Err(e) => shared.notice(e),
             }
@@ -377,6 +379,8 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
             id: line_id(&job, 0),
             track: job.track,
             partial: job.partial,
+            start_s: job.start_s,
+            draft,
             calls,
             waited_s: began.duration_since(job.asked).as_secs_f32(),
             busy_s: began.elapsed().as_secs_f32(),

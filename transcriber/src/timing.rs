@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::agreement::{agreed, compared_words};
+use crate::agreement::{Agreement, Fit, agreed, compared_words};
 use crate::session::SENTENCE_PADDING;
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -18,6 +18,7 @@ pub struct Seen {
     pub calls: usize,
     pub waited_s: f32,
     pub busy_s: f32,
+    pub draft: String,
 }
 
 pub fn read(timeline: &str) -> Result<Vec<Seen>, String> {
@@ -71,6 +72,9 @@ pub struct Timing {
     pub draft_busy_s: f32,
     pub final_busy_s: f32,
     pub replay_s: f32,
+    pub drafts_after_settled: usize,
+    pub drafts_anchored: usize,
+    pub drafts_cut: usize,
 }
 
 fn sentence_of(id: &str) -> String {
@@ -111,6 +115,17 @@ impl Timing {
             }
         }
         for sentence in sentences.values() {
+            let mut agreement = Agreement::default();
+            for job in &sentence.draft_jobs {
+                if let Some(fit) = agreement.show(1, job.start_s, &job.draft).1 {
+                    self.drafts_after_settled += 1;
+                    match fit {
+                        Fit::Anchored => self.drafts_anchored += 1,
+                        Fit::Cut => self.drafts_cut += 1,
+                        Fit::BeginsWithSettled => {}
+                    }
+                }
+            }
             if sentence.finals.is_empty() {
                 continue;
             }
@@ -187,7 +202,9 @@ pub fn report(timing: &Timing) -> String {
     let _ = writeln!(out, "first drafts sharing no word with their final: {}", share(timing.first_drafts_sharing_no_word_with_the_final, with_draft));
     let _ = writeln!(out, "gap between drafts s: {}", spread(&timing.draft_gap_s));
     let _ = writeln!(out, "sentence end to final s: {}", spread(&timing.final_late_s));
-    let _ = writeln!(out, "settled words a later draft changed: {}", share(timing.settled_words_a_draft_changed, timing.settled_words));
+    let _ = writeln!(out, "settled words a later shown draft changed: {}", share(timing.settled_words_a_draft_changed, timing.settled_words));
+    let not_beginning = timing.drafts_anchored + timing.drafts_cut;
+    let _ = writeln!(out, "drafts not beginning with the settled words: {} (anchor placed {}, cut {})", share(not_beginning, timing.drafts_after_settled), timing.drafts_anchored, timing.drafts_cut);
     let _ = writeln!(out, "settled words the final changed: {}", share(timing.settled_words_the_final_changed, timing.settled_words));
     let _ = writeln!(out, "shown words the next draft changed: {}", share(timing.shown_words_the_next_draft_changed, timing.shown_words));
     let _ = writeln!(out, "model calls: {} drafts, {} finals", timing.draft_calls, timing.final_calls);
@@ -213,10 +230,25 @@ mod tests {
     #[test]
     fn the_events_a_replay_writes_are_the_ones_the_report_reads() {
         let line = |partial, text: &str| Event::Line { id: "system-1".into(), track: Track::System, speaker: "Ana Lima".into(), start_s: 1.0, end_s: 3.0, text: text.into(), partial };
-        let heard = Event::Heard { id: "system-1".into(), track: Track::System, partial: false, calls: 1, waited_s: 0.1, busy_s: 0.5 };
+        let heard = Event::Heard { id: "system-1".into(), track: Track::System, partial: false, start_s: 1.0, draft: String::new(), calls: 1, waited_s: 0.1, busy_s: 0.5 };
         let timeline = [line(true, "Bom"), heard, line(false, "Bom dia.")].iter().map(|event| serde_json::to_string(event).unwrap()).collect::<Vec<_>>().join("\n");
         let timing = Timing::default().measure(&read(&timeline).unwrap());
         assert_eq!((timing.sentences, timing.sentences_without_draft, timing.final_calls), (1, 0, 1));
+    }
+
+    #[test]
+    fn drafts_after_something_settled_are_counted_by_how_they_fit_the_settled_words() {
+        let job = |at, draft: &str| Seen { at, kind: "heard".into(), id: "system-1".into(), partial: true, draft: draft.into(), ..Seen::default() };
+        let timeline = [
+            job(2.5, "Bom dia, Ana"),
+            job(3.5, "bom dia Ana Lima"),
+            job(4.5, "Oi, bom dia Ana Lima"),
+            job(5.5, "Boa tarde, Rui"),
+            job(6.5, "Bom dia Ana Lima chegou"),
+        ];
+        let timing = Timing::default().measure(&timeline);
+        assert_eq!((timing.drafts_after_settled, timing.drafts_anchored, timing.drafts_cut), (3, 1, 1));
+        assert!(report(&timing).contains("drafts not beginning with the settled words: 2 of 3 (anchor placed 1, cut 1)"));
     }
 
     #[test]
