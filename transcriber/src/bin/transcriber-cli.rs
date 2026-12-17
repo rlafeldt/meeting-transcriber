@@ -1,11 +1,14 @@
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use transcriber::asr::LazyEngine;
 use transcriber::config::Config;
-use transcriber::{capture, meeting, windows};
+use transcriber::{capture, meeting, timing, windows};
 use transcriber::session::{Event, Input, Session, Sink};
 use transcriber::store::clock;
 
+const USAGE: &str = "usage: transcriber-cli [seconds | --replay mic.wav system.wav [--timeline out.jsonl] | --report timeline.jsonl...]";
 const BROWSER_SHOWS_A_PAGE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn main() -> Result<(), String> {
@@ -46,23 +49,56 @@ fn main() -> Result<(), String> {
         }
         return Ok(());
     }
-    let (input, seconds) = match args.as_slice() {
-        [flag, mic, system] if flag == "--replay" => {
-            let longest = capture::wav_seconds(mic.as_ref())?.max(capture::wav_seconds(system.as_ref())?);
-            (Input::Files { mic: mic.into(), system: system.into() }, Some(longest as u64 + 2))
+    if let [flag, timelines @ ..] = args.as_slice()
+        && flag == "--report"
+    {
+        let mut runs = Vec::new();
+        for path in timelines {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            runs.push(timing::measure(&timing::read(&text).map_err(|e| format!("{path}: {e}"))?));
         }
-        [seconds] => (Input::Devices, Some(seconds.parse().map_err(|_| "usage: transcriber-cli [seconds | --replay mic.wav system.wav]")?)),
-        _ => (Input::Devices, None),
+        print!("{}", timing::report(&timing::pooled(&runs)));
+        return Ok(());
+    }
+    let (input, seconds, timeline) = match args.as_slice() {
+        [flag, mic, system, rest @ ..] if flag == "--replay" => {
+            let timeline = match rest {
+                [] => None,
+                [flag, path] if flag == "--timeline" => Some(std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?),
+                _ => return Err(USAGE.into()),
+            };
+            let longest = capture::wav_seconds(mic.as_ref())?.max(capture::wav_seconds(system.as_ref())?);
+            (Input::Files { mic: mic.into(), system: system.into() }, Some(longest as u64 + 2), timeline)
+        }
+        [seconds] => (Input::Devices, Some(seconds.parse().map_err(|_| USAGE)?), None),
+        _ => (Input::Devices, None, None),
     };
     let config = Config::load()?;
     let engine = Arc::new(LazyEngine::new(config.model.clone()));
-    let sink: Sink = Arc::new(|event| match event {
-        Event::Line { speaker, start_s, text, partial: false, .. } if !text.is_empty() => {
-            println!("[{}] {speaker}: {text}", clock(start_s))
+    let began = Instant::now();
+    let timeline = timeline.map(Mutex::new);
+    let stamp = move |event: &Event| {
+        if let Some(timeline) = &timeline
+            && matches!(event, Event::Line { .. } | Event::Heard { .. })
+        {
+            let stamped = Stamped { at: began.elapsed().as_secs_f32(), event };
+            if let Ok(line) = serde_json::to_string(&stamped)
+                && let Err(e) = timeline.lock().unwrap().write_all(format!("{line}\n").as_bytes())
+            {
+                eprintln!("notice: the timeline could not be written ({e})");
+            }
         }
-        Event::Line { speaker, text, partial: true, .. } => eprintln!("    … {speaker}: {text}"),
-        Event::Notice { message } => eprintln!("notice: {message}"),
-        _ => {}
+    };
+    let sink: Sink = Arc::new(move |event| {
+        stamp(&event);
+        match event {
+            Event::Line { speaker, start_s, text, partial: false, .. } if !text.is_empty() => {
+                println!("[{}] {speaker}: {text}", clock(start_s))
+            }
+            Event::Line { speaker, text, partial: true, .. } => eprintln!("    … {speaker}: {text}"),
+            Event::Notice { message } => eprintln!("notice: {message}"),
+            _ => {}
+        }
     });
     let session = Session::start(config, engine, input, sink)?;
     match seconds {
@@ -75,4 +111,11 @@ fn main() -> Result<(), String> {
     let summary = session.stop()?.summary();
     println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct Stamped<'a> {
+    at: f32,
+    #[serde(flatten)]
+    event: &'a Event,
 }

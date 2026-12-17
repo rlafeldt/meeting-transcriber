@@ -22,7 +22,7 @@ use crate::voice::{Turn, TurnReader, cut};
 use crate::voices::Voices;
 use crate::{RATE, SAMPLE_RATE, Track};
 
-const SENTENCE_PADDING: f32 = 0.15;
+pub const SENTENCE_PADDING: f32 = 0.15;
 const ANALYSIS_INTERVAL: Duration = Duration::from_millis(400);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(2500);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(150);
@@ -35,7 +35,8 @@ const LONGEST_REST_BETWEEN_MEETING_CHECKS: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Line { id: String, track: Track, speaker: String, start_s: f32, text: String, partial: bool },
+    Line { id: String, track: Track, speaker: String, start_s: f32, end_s: f32, text: String, partial: bool },
+    Heard { track: Track, partial: bool, calls: usize, busy_s: f32 },
     Speakers { relabels: Vec<Relabel>, unnamed: Vec<String> },
     Level { track: Track, level: f32 },
     Notice { message: String },
@@ -97,6 +98,7 @@ impl Shared {
             track: job.track,
             speaker,
             start_s: job.start_s,
+            end_s: job.start_s + job.samples.len() as f32 / RATE,
             text,
             partial: true,
         });
@@ -105,6 +107,7 @@ impl Shared {
     fn show_turn(&self, job: &Job, n: usize, turn: Turn, speech_s: f32, text: String) {
         let id = line_id(job, n);
         let start_s = job.start_s + turn.speech.start;
+        let end_s = job.start_s + turn.speech.end;
         let mut speaker = String::new();
         if !text.is_empty() {
             let mut conversation = self.conversation.lock().unwrap();
@@ -114,7 +117,7 @@ impl Shared {
             self.save_live(&conversation);
             self.announce(changes, &conversation);
         }
-        (self.sink)(Event::Line { id, track: job.track, speaker, start_s, text, partial: false });
+        (self.sink)(Event::Line { id, track: job.track, speaker, start_s, end_s, text, partial: false });
     }
 
     fn remember_voices(&self, conversation: &Conversation) {
@@ -344,7 +347,10 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         .ok();
     while let Some(job) = queue.next() {
         let Some(transcriber) = transcriber.as_mut() else { continue };
+        let began = Instant::now();
+        let mut calls = 0;
         let mut hear = |samples: &[f32], speech_s: f32| {
+            calls += 1;
             let text = transcriber.hear(samples, job.partial)?;
             Ok::<_, String>(if fits_in(&text, speech_s) { text } else { String::new() })
         };
@@ -353,15 +359,16 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
                 Ok(text) => shared.show_preview(&job, text),
                 Err(e) => shared.notice(e),
             }
-            continue;
-        }
-        for (n, turn) in turns_in(&job, reader.as_mut(), &shared).into_iter().enumerate() {
-            let speech_s = (turn.speech.end - turn.speech.start).min(job.speech_s);
-            match hear(cut(&job.samples, turn.speech), speech_s) {
-                Ok(text) => shared.show_turn(&job, n, turn, speech_s, text),
-                Err(e) => shared.notice(e),
+        } else {
+            for (n, turn) in turns_in(&job, reader.as_mut(), &shared).into_iter().enumerate() {
+                let speech_s = (turn.speech.end - turn.speech.start).min(job.speech_s);
+                match hear(cut(&job.samples, turn.speech), speech_s) {
+                    Ok(text) => shared.show_turn(&job, n, turn, speech_s, text),
+                    Err(e) => shared.notice(e),
+                }
             }
         }
+        (shared.sink)(Event::Heard { track: job.track, partial: job.partial, calls, busy_s: began.elapsed().as_secs_f32() });
     }
 }
 
