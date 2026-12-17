@@ -37,7 +37,7 @@ const LONGEST_REST_BETWEEN_MEETING_CHECKS: Duration = Duration::from_secs(20);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Line { id: String, track: Track, speaker: String, start_s: f32, end_s: f32, text: String, partial: bool },
-    Heard { track: Track, partial: bool, calls: usize, busy_s: f32 },
+    Heard { id: String, track: Track, partial: bool, calls: usize, waited_s: f32, busy_s: f32 },
     Speakers { relabels: Vec<Relabel>, unnamed: Vec<String> },
     Level { track: Track, level: f32 },
     Notice { message: String },
@@ -373,7 +373,14 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
                 }
             }
         }
-        (shared.sink)(Event::Heard { track: job.track, partial: job.partial, calls, busy_s: began.elapsed().as_secs_f32() });
+        (shared.sink)(Event::Heard {
+            id: line_id(&job, 0),
+            track: job.track,
+            partial: job.partial,
+            calls,
+            waited_s: began.duration_since(job.asked).as_secs_f32(),
+            busy_s: began.elapsed().as_secs_f32(),
+        });
     }
 }
 
@@ -656,6 +663,7 @@ impl TrackWorker {
             speech_s: end - start,
             samples: self.pending[from..to].to_vec(),
             partial,
+            asked: Instant::now(),
         });
     }
 

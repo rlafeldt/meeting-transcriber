@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -145,6 +146,7 @@ pub struct Job {
     pub speech_s: f32,
     pub samples: Vec<f32>,
     pub partial: bool,
+    pub asked: Instant,
 }
 
 #[derive(Default)]
@@ -203,7 +205,7 @@ mod tests {
     use super::*;
 
     fn job(track: Track, id: u64, partial: bool) -> Job {
-        Job { track, id, start_s: 0.0, speech_s: 0.0, samples: Vec::new(), partial }
+        Job { track, id, start_s: 0.0, speech_s: 0.0, samples: Vec::new(), partial, asked: Instant::now() }
     }
 
     fn order(queue: &JobQueue) -> Vec<(Track, u64, bool)> {

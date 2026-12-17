@@ -17,6 +17,7 @@ pub struct Seen {
     pub text: String,
     pub partial: bool,
     pub calls: usize,
+    pub waited_s: f32,
     pub busy_s: f32,
 }
 
@@ -32,9 +33,40 @@ fn agreed(a: &[String], b: &[String]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+fn kept_in(a: &[String], b: &[String]) -> Vec<bool> {
+    let mut longest = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            longest[i][j] = if a[i] == b[j] { longest[i + 1][j + 1] + 1 } else { longest[i + 1][j].max(longest[i][j + 1]) };
+        }
+    }
+    let mut kept = vec![false; a.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            kept[i] = true;
+            (i, j) = (i + 1, j + 1);
+        } else if longest[i + 1][j] >= longest[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    kept
+}
+
+fn changed_in(a: &[String], b: &[String]) -> usize {
+    kept_in(a, b).iter().filter(|kept| !**kept).count()
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Timing {
     pub first_draft_s: Vec<f32>,
+    pub first_draft_asked_after_speech_s: Vec<f32>,
+    pub first_draft_waited_for_the_model_s: Vec<f32>,
+    pub first_draft_model_call_s: Vec<f32>,
+    pub first_drafts_sharing_no_word_with_the_final: usize,
+    pub sentences: usize,
     pub sentences_without_draft: usize,
     pub draft_gap_s: Vec<f32>,
     pub final_late_s: Vec<f32>,
@@ -54,8 +86,10 @@ fn sentence_of(id: &str) -> String {
     id.splitn(3, '-').take(2).collect::<Vec<_>>().join("-")
 }
 
+#[derive(Default)]
 struct Sentence<'a> {
     drafts: Vec<&'a Seen>,
+    draft_jobs: Vec<&'a Seen>,
     finals: Vec<&'a Seen>,
 }
 
@@ -67,13 +101,14 @@ pub fn measure(timeline: &[Seen]) -> Timing {
             "heard" if seen.partial => {
                 timing.draft_calls += seen.calls;
                 timing.draft_busy_s += seen.busy_s;
+                sentences.entry(sentence_of(&seen.id)).or_default().draft_jobs.push(seen);
             }
             "heard" => {
                 timing.final_calls += seen.calls;
                 timing.final_busy_s += seen.busy_s;
             }
             "line" if !seen.text.is_empty() => {
-                let sentence = sentences.entry(sentence_of(&seen.id)).or_insert(Sentence { drafts: Vec::new(), finals: Vec::new() });
+                let sentence = sentences.entry(sentence_of(&seen.id)).or_default();
                 if seen.partial {
                     sentence.drafts.push(seen);
                 } else {
@@ -87,33 +122,45 @@ pub fn measure(timeline: &[Seen]) -> Timing {
         if sentence.finals.is_empty() {
             continue;
         }
+        timing.sentences += 1;
         timing.final_late_s.extend(sentence.finals.iter().map(|f| f.at - f.end_s));
         let Some(first) = sentence.drafts.first() else {
             timing.sentences_without_draft += 1;
             continue;
         };
-        timing.first_draft_s.push(first.at - (first.start_s + SENTENCE_PADDING));
+        let speech_began = first.start_s + SENTENCE_PADDING;
+        timing.first_draft_s.push(first.at - speech_began);
+        if let Some(job) = sentence.draft_jobs.iter().find(|job| job.at >= first.at) {
+            let asked = job.at - job.busy_s - job.waited_s;
+            timing.first_draft_asked_after_speech_s.push(asked - speech_began);
+            timing.first_draft_waited_for_the_model_s.push(job.waited_s);
+            timing.first_draft_model_call_s.push(job.busy_s);
+        }
         timing.draft_gap_s.extend(sentence.drafts.windows(2).map(|pair| pair[1].at - pair[0].at));
         let drafts: Vec<Vec<String>> = sentence.drafts.iter().map(|d| words(&d.text)).collect();
         let final_words = words(&sentence.finals.iter().map(|f| f.text.as_str()).collect::<Vec<_>>().join(" "));
+        if !drafts[0].iter().any(|word| final_words.contains(word)) {
+            timing.first_drafts_sharing_no_word_with_the_final += 1;
+        }
         for pair in drafts.windows(2) {
             timing.shown_words += pair[0].len();
-            timing.shown_words_the_next_draft_changed += (0..pair[0].len()).filter(|&i| pair[1].get(i) != Some(&pair[0][i])).count();
+            timing.shown_words_the_next_draft_changed += changed_in(&pair[0], &pair[1]);
         }
-        let mut settled: Vec<(usize, &String)> = Vec::new();
+        let mut settled: Vec<String> = Vec::new();
+        let mut changed_later = Vec::new();
         for (k, pair) in drafts.windows(2).enumerate() {
-            let newly = settled.len()..agreed(&pair[0], &pair[1]);
-            settled.extend(newly.map(|i| (k + 1, &pair[1][i])));
+            let newly = settled.len()..agreed(&pair[0], &pair[1]).max(settled.len());
+            settled.extend(pair[1][newly].iter().cloned());
+            changed_later.resize(settled.len(), false);
+            if let Some(next) = drafts.get(k + 2) {
+                for (changed, kept) in changed_later.iter_mut().zip(kept_in(&settled, next)) {
+                    *changed |= !kept;
+                }
+            }
         }
         timing.settled_words += settled.len();
-        for (i, (since, word)) in settled.iter().enumerate() {
-            if drafts[since + 1..].iter().any(|later| later.get(i) != Some(word)) {
-                timing.settled_words_a_draft_changed += 1;
-            }
-            if final_words.get(i) != Some(word) {
-                timing.settled_words_the_final_changed += 1;
-            }
-        }
+        timing.settled_words_a_draft_changed += changed_later.iter().filter(|changed| **changed).count();
+        timing.settled_words_the_final_changed += changed_in(&settled, &final_words);
     }
     timing
 }
@@ -122,6 +169,11 @@ pub fn pooled(runs: &[Timing]) -> Timing {
     let mut all = Timing::default();
     for run in runs {
         all.first_draft_s.extend(&run.first_draft_s);
+        all.first_draft_asked_after_speech_s.extend(&run.first_draft_asked_after_speech_s);
+        all.first_draft_waited_for_the_model_s.extend(&run.first_draft_waited_for_the_model_s);
+        all.first_draft_model_call_s.extend(&run.first_draft_model_call_s);
+        all.first_drafts_sharing_no_word_with_the_final += run.first_drafts_sharing_no_word_with_the_final;
+        all.sentences += run.sentences;
         all.sentences_without_draft += run.sentences_without_draft;
         all.draft_gap_s.extend(&run.draft_gap_s);
         all.final_late_s.extend(&run.final_late_s);
@@ -159,7 +211,12 @@ pub fn report(timing: &Timing) -> String {
     let busy_s = timing.draft_busy_s + timing.final_busy_s;
     let mut out = String::new();
     let _ = writeln!(out, "speech start to first draft s: {}", spread(&timing.first_draft_s));
-    let _ = writeln!(out, "sentences with no draft: {}", timing.sentences_without_draft);
+    let _ = writeln!(out, "  of which asked after speech start s: {}", spread(&timing.first_draft_asked_after_speech_s));
+    let _ = writeln!(out, "  of which waited for the model s: {}", spread(&timing.first_draft_waited_for_the_model_s));
+    let _ = writeln!(out, "  of which the model call s: {}", spread(&timing.first_draft_model_call_s));
+    let with_draft = timing.sentences - timing.sentences_without_draft;
+    let _ = writeln!(out, "sentences with a draft: {}", share(with_draft, timing.sentences));
+    let _ = writeln!(out, "first drafts sharing no word with their final: {}", share(timing.first_drafts_sharing_no_word_with_the_final, with_draft));
     let _ = writeln!(out, "gap between drafts s: {}", spread(&timing.draft_gap_s));
     let _ = writeln!(out, "sentence end to final s: {}", spread(&timing.final_late_s));
     let _ = writeln!(out, "settled words a later draft changed: {}", share(timing.settled_words_a_draft_changed, timing.settled_words));
@@ -203,6 +260,29 @@ mod tests {
         assert_eq!(timing.settled_words_the_final_changed, 0);
         assert_eq!(timing.shown_words_the_next_draft_changed, 1);
         assert_eq!(timing.shown_words, 5);
+    }
+
+    #[test]
+    fn a_word_the_final_inserted_does_not_count_the_settled_words_after_it_as_changed() {
+        let timeline = [draft(2.5, "bom dia Ana"), draft(3.5, "bom dia Ana"), last(6.0, "system-1", 5.0, "Oi, bom dia, Ana.")];
+        let timing = measure(&timeline);
+        assert_eq!((timing.settled_words, timing.settled_words_the_final_changed), (3, 0));
+        assert_eq!(timing.first_drafts_sharing_no_word_with_the_final, 0);
+    }
+
+    #[test]
+    fn a_first_draft_in_another_language_shares_no_word_with_its_final() {
+        let timeline = [draft(2.5, "Good morning"), last(6.0, "system-1", 5.0, "Bom dia.")];
+        assert_eq!(measure(&timeline).first_drafts_sharing_no_word_with_the_final, 1);
+    }
+
+    #[test]
+    fn the_first_drafts_time_splits_into_asking_waiting_and_the_model_call() {
+        let job = Seen { at: 2.6, kind: "heard".into(), id: "system-1".into(), partial: true, calls: 1, waited_s: 0.3, busy_s: 0.7, ..Seen::default() };
+        let timing = measure(&[draft(2.5, "Bom"), job, last(6.0, "system-1", 5.2, "Bom dia.")]);
+        assert!((timing.first_draft_asked_after_speech_s[0] - 0.6).abs() < 1e-4);
+        assert_eq!(timing.first_draft_waited_for_the_model_s, [0.3]);
+        assert_eq!(timing.first_draft_model_call_s, [0.7]);
     }
 
     #[test]
