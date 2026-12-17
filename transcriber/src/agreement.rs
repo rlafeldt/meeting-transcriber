@@ -11,10 +11,20 @@ impl PartialEq for Word {
 }
 
 fn words(text: &str) -> Vec<Word> {
-    text.split_whitespace()
-        .map(|shown| Word { shown: shown.into(), compared: comparable(shown) })
-        .filter(|word| !word.compared.is_empty())
-        .collect()
+    let mut words: Vec<Word> = Vec::new();
+    let mut symbols_before = String::new();
+    for token in text.split_whitespace() {
+        let compared = comparable(token);
+        if !compared.is_empty() {
+            words.push(Word { shown: format!("{symbols_before}{token}"), compared });
+            symbols_before.clear();
+        } else if let Some(word) = words.last_mut() {
+            word.shown = format!("{} {token}", word.shown);
+        } else {
+            symbols_before = format!("{symbols_before}{token} ");
+        }
+    }
+    words
 }
 
 pub fn compared_words(text: &str) -> Vec<String> {
@@ -42,11 +52,14 @@ pub enum Fit {
 fn after_anchor(draft: &[Word], settled: &[Word]) -> Option<usize> {
     let anchor = &settled[settled.len().saturating_sub(ANCHOR_WORDS)..];
     let expected = settled.len() - anchor.len();
+    let lined_up_before = |at: usize| settled[..expected].iter().rev().zip(draft[..at].iter().rev()).take_while(|(a, b)| a == b).count();
     (0..=ANCHOR_REACH)
         .flat_map(|shift| [expected.checked_sub(shift), Some(expected + shift)])
         .flatten()
-        .find(|&at| draft.get(at..at + anchor.len()) == Some(anchor))
-        .map(|at| at + anchor.len())
+        .enumerate()
+        .filter(|&(_, at)| draft.get(at..at + anchor.len()) == Some(anchor))
+        .max_by_key(|&(nearness, at)| (lined_up_before(at), std::cmp::Reverse(nearness)))
+        .map(|(_, at)| at + anchor.len())
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +110,13 @@ mod tests {
     fn a_first_draft_is_shown_as_it_came() {
         let mut agreement = Agreement::default();
         assert_eq!(agreement.show(1, 0.0, "Bom dia, Ana").0, "Bom dia, Ana");
+    }
+
+    #[test]
+    fn symbols_standing_alone_stay_on_screen_with_the_word_beside_them() {
+        let mut agreement = Agreement::default();
+        assert_eq!(agreement.show(1, 0.0, "— Ana & Rui: 50 % ...").0, "— Ana & Rui: 50 % ...");
+        assert_eq!(compared_words("— Ana & Rui: 50 % ..."), ["ana", "rui", "50"]);
     }
 
     #[test]
@@ -155,6 +175,20 @@ mod tests {
         let mut agreement = settled_bom_dia_ana();
         let shown = agreement.show(1, 0.0, "dia Ana Lima chegou");
         assert_eq!(shown, ("Bom dia, Ana Lima chegou".into(), Some(Fit::Anchored)));
+    }
+
+    #[test]
+    fn repeated_settled_words_continue_where_the_most_settled_words_line_up() {
+        let mut agreement = Agreement::default();
+        agreement.show(1, 0.0, "não não não");
+        agreement.show(1, 0.0, "não não não");
+        let shown = agreement.show(1, 0.0, "é não não não sei");
+        assert_eq!(shown, ("não não não sei".into(), Some(Fit::Anchored)));
+        let mut agreement = Agreement::default();
+        agreement.show(1, 0.0, "Bom dia, bom dia");
+        agreement.show(1, 0.0, "bom dia bom dia");
+        let shown = agreement.show(1, 0.0, "Oi, bom dia, bom dia, pessoal");
+        assert_eq!(shown, ("Bom dia, bom dia pessoal".into(), Some(Fit::Anchored)));
     }
 
     #[test]
