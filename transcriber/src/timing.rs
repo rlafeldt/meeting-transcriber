@@ -80,6 +80,7 @@ pub struct Timing {
     pub final_waited_behind_a_stopped_draft_s: Vec<f32>,
     pub drafts_stopped_of_asked: BTreeMap<String, (usize, usize)>,
     pub most_drafts_stopped_in_a_row: usize,
+    pub drafts_held_in_a_pause: BTreeMap<String, usize>,
 }
 
 fn sentence_of(id: &str) -> String {
@@ -129,6 +130,7 @@ impl Timing {
                         self.final_waited_behind_a_stopped_draft_s.push(seen.waited_s);
                     }
                 }
+                "draft_held" => *self.drafts_held_in_a_pause.entry(track_of(&seen.id).to_string()).or_default() += 1,
                 "line" if !seen.text.is_empty() => {
                     let sentence = sentences.entry(sentence_of(&seen.id)).or_default();
                     if seen.partial {
@@ -233,6 +235,9 @@ pub fn report(timing: &Timing) -> String {
     let stopped: Vec<String> = timing.drafts_stopped_of_asked.iter().map(|(track, (stopped, asked))| format!("{track} {}", share(*stopped, *asked))).collect();
     let stopped = if stopped.is_empty() { "-".to_string() } else { stopped.join(", ") };
     let _ = writeln!(out, "drafts stopped for a final: {stopped} (most in a row on one track {})", timing.most_drafts_stopped_in_a_row);
+    let held: Vec<String> = timing.drafts_held_in_a_pause.iter().map(|(track, held)| format!("{track} {held}")).collect();
+    let held = if held.is_empty() { "-".to_string() } else { held.join(", ") };
+    let _ = writeln!(out, "drafts not asked because the track paused: {held}");
     let _ = writeln!(out, "settled words a later shown draft changed: {}", share(timing.settled_words_a_draft_changed, timing.settled_words));
     let not_beginning = timing.drafts_anchored + timing.drafts_cut;
     let _ = writeln!(out, "drafts not beginning with the settled words: {} (anchor placed {}, cut {})", share(not_beginning, timing.drafts_after_settled), timing.drafts_anchored, timing.drafts_cut);
@@ -266,6 +271,9 @@ mod tests {
         let timing = Timing::default().measure(&read(&timeline).unwrap());
         assert_eq!((timing.sentences, timing.sentences_without_draft, timing.final_calls), (1, 0, 1));
         assert_eq!(timing.drafts_stopped_of_asked["system"], (1, 1));
+        let held = serde_json::to_string(&Event::DraftHeld { id: "mic-2".into(), track: Track::Mic }).unwrap();
+        let timing = Timing::default().measure(&read(&held).unwrap());
+        assert!(report(&timing).contains("drafts not asked because the track paused: mic 1"));
     }
 
     #[test]

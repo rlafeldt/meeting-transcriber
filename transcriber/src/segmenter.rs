@@ -9,6 +9,7 @@ pub struct Tuning {
     pub end_silence: f32,
     pub keep_when_silent: f32,
     pub partial_min_speech: f32,
+    pub draft_pause: f32,
     pub longest_sentence: f32,
     pub same_turn_gap: f32,
 }
@@ -19,6 +20,7 @@ impl Default for Tuning {
             end_silence: 0.6,
             keep_when_silent: 0.5,
             partial_min_speech: 0.7,
+            draft_pause: 0.3,
             longest_sentence: 20.0,
             same_turn_gap: 0.8,
         }
@@ -61,7 +63,8 @@ pub fn decide(speech: &[Speech], buffered: f32, tuning: &Tuning) -> Decision {
     {
         talking_since = turn.start;
     }
-    let ongoing_from = (still_talking && buffered - talking_since >= tuning.partial_min_speech).then_some(talking_since);
+    let paused = buffered - last.end >= tuning.draft_pause;
+    let ongoing_from = (still_talking && !paused && buffered - talking_since >= tuning.partial_min_speech).then_some(talking_since);
     let drop_before = finalize.last().map_or(0.0, |turn| turn.end);
     Decision { finalize, drop_before, ongoing_from }
 }
@@ -151,6 +154,24 @@ mod tests {
     fn seven_tenths_of_a_second_of_speech_get_a_preview() {
         let d = decide(&[s(0.2, 0.9)], 0.95, &Tuning::default());
         assert_eq!(d.ongoing_from, Some(0.2));
+    }
+
+    #[test]
+    fn a_draft_is_asked_two_tenths_into_a_pause_but_not_four_tenths_into_it() {
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.2, &Tuning::default()).ongoing_from, Some(0.2));
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.4, &Tuning::default()).ongoing_from, None);
+    }
+
+    #[test]
+    fn a_sentence_with_no_draft_in_its_pause_is_still_finalized_after_six_tenths() {
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.4, &Tuning::default()).finalize, []);
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.65, &Tuning::default()).finalize, [s(0.2, 2.0)]);
+    }
+
+    #[test]
+    fn a_speaker_who_resumes_after_four_tenths_gets_drafts_again() {
+        let d = decide(&[s(0.2, 2.0), s(2.4, 3.0)], 3.05, &Tuning::default());
+        assert_eq!((d.finalize, d.ongoing_from), (Vec::new(), Some(0.2)));
     }
 
     #[test]

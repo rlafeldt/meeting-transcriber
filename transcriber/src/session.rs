@@ -38,6 +38,7 @@ const LONGEST_REST_BETWEEN_MEETING_CHECKS: Duration = Duration::from_secs(20);
 pub enum Event {
     Line { id: String, track: Track, speaker: String, start_s: f32, end_s: f32, text: String, partial: bool },
     Heard { id: String, track: Track, partial: bool, start_s: f32, draft: String, calls: usize, waited_s: f32, busy_s: f32, stopped: bool },
+    DraftHeld { id: String, track: Track },
     Speakers { relabels: Vec<Relabel>, unnamed: Vec<String> },
     Level { track: Track, level: f32 },
     Notice { message: String },
@@ -627,13 +628,19 @@ impl TrackWorker {
         self.last_analysis = Instant::now();
         let buffered = self.pending.len() as f32 / RATE;
         let speech = self.detect();
-        let decision = decide(&speech, buffered, &Tuning::default());
+        let tuning = Tuning::default();
+        let decision = decide(&speech, buffered, &tuning);
+        let draft_held = decision.ongoing_from.is_none()
+            && decide(&speech, buffered, &Tuning { draft_pause: f32::INFINITY, ..tuning }).ongoing_from.is_some();
         self.submit_finished(&decision.finalize);
+        let due = preview_due(self.last_preview, self.next_id, Instant::now());
         if let Some(from) = decision.ongoing_from
-            && preview_due(self.last_preview, self.next_id, Instant::now())
+            && due
         {
             self.last_preview = Some((self.next_id, Instant::now()));
             self.submit(from, buffered, true);
+        } else if draft_held && due {
+            (self.shared.sink)(Event::DraftHeld { id: format!("{}-{}", self.track.file_tag(), self.next_id), track: self.track });
         }
         self.drop_front((decision.drop_before * RATE) as usize);
         self.analysed = self.pending.len();

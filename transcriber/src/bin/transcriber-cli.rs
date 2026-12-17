@@ -79,7 +79,7 @@ fn main() -> Result<(), String> {
     let stamped = timeline.clone();
     let sink: Sink = Arc::new(move |event| {
         if let Some(timeline) = &stamped
-            && matches!(event, Event::Line { .. } | Event::Heard { .. })
+            && matches!(event, Event::Line { .. } | Event::Heard { .. } | Event::DraftHeld { .. })
         {
             timeline.write(&event);
         }
