@@ -118,7 +118,7 @@ impl Transcriber {
         };
         let language = self.languages[chosen].clone();
         let heard = self.run(audio, &language, stoppable)?;
-        if !preview && guessed(&self.word_probabilities(), speech_s) {
+        if guessed(&self.word_probabilities(), speech_s, preview) {
             return Ok(Outcome::Said(String::new()));
         }
         Ok(heard)
@@ -184,8 +184,8 @@ impl Transcriber {
     }
 }
 
-fn guessed(word_probabilities: &[f32], speech_s: f32) -> bool {
-    !enough_to_judge(speech_s) && word_probabilities.iter().any(|p| *p < LEAST_SURE_WORD)
+fn guessed(word_probabilities: &[f32], speech_s: f32, preview: bool) -> bool {
+    !preview && !enough_to_judge(speech_s) && word_probabilities.iter().any(|p| *p < LEAST_SURE_WORD)
 }
 
 pub fn fits_in(text: &str, speech_s: f32) -> bool {
@@ -271,14 +271,19 @@ mod tests {
 
     #[test]
     fn a_short_piece_with_a_word_the_model_only_guessed_gives_no_line() {
-        assert!(guessed(&[0.9, 0.12], 0.9));
-        assert!(!guessed(&[0.9, 0.3], 0.9));
-        assert!(!guessed(&[], 0.9));
+        assert!(guessed(&[0.9, 0.12], 0.9, false));
+        assert!(!guessed(&[0.9, 0.3], 0.9, false));
+        assert!(!guessed(&[], 0.9, false));
     }
 
     #[test]
     fn a_longer_piece_keeps_its_text_whatever_its_least_likely_word() {
-        assert!(!guessed(&[0.9, 0.02], 1.5));
+        assert!(!guessed(&[0.9, 0.02], 1.5, false));
+    }
+
+    #[test]
+    fn a_draft_is_shown_even_when_one_of_its_words_is_a_guess() {
+        assert!(!guessed(&[0.9, 0.02], 0.9, true));
     }
 
     fn humming(pitch: f32, swells_per_second: f32, seconds: f32) -> Vec<f32> {
