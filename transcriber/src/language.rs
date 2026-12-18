@@ -5,9 +5,14 @@ const USUAL_LANGUAGE: f32 = 0.9;
 const DOUBT: f32 = 0.03;
 const ENOUGH_TO_JUDGE_S: f32 = 1.5;
 
+fn enough_to_judge(speech_s: f32) -> bool {
+    speech_s >= ENOUGH_TO_JUDGE_S
+}
+
 #[derive(Debug)]
 pub struct CallLanguage {
     belief: Vec<f32>,
+    settled: bool,
 }
 
 impl CallLanguage {
@@ -17,10 +22,13 @@ impl CallLanguage {
         if let Some(usual) = belief.first_mut() {
             *usual = USUAL_LANGUAGE;
         }
-        Self { belief }
+        Self { belief, settled: false }
     }
 
     pub fn choose(&mut self, sounds_like: &[f32], speech_s: f32, preview: bool) -> usize {
+        if self.settled && !preview && !enough_to_judge(speech_s) {
+            return self.likeliest();
+        }
         let after = self.after(sounds_like, speech_s);
         let chosen = after.likeliest();
         if !preview {
@@ -47,7 +55,7 @@ impl CallLanguage {
             .collect();
         let total: f32 = belief.iter().sum::<f32>().max(f32::EPSILON);
         belief.iter_mut().for_each(|b| *b /= total);
-        Self { belief }
+        Self { belief, settled: self.settled || enough_to_judge(speech_s) }
     }
 }
 
@@ -62,7 +70,7 @@ impl TrackLanguages {
     }
 
     pub fn heard(&mut self, track: Track, language: usize, speech_s: f32) {
-        if speech_s >= ENOUGH_TO_JUDGE_S {
+        if enough_to_judge(speech_s) {
             self.judged[track.index()] = Some(language);
         }
     }
@@ -141,6 +149,41 @@ mod tests {
         tracks.heard(Track::System, PT, 4.0);
         tracks.heard(Track::System, EN, 3.0);
         assert_eq!(tracks.judged(Track::System), Some(EN));
+    }
+
+    #[test]
+    fn short_replies_that_sound_english_stay_in_the_language_the_call_has_settled_on() {
+        let mut call = CallLanguage::new(2);
+        assert_eq!(call.choose(&[0.98, 0.01], 4.0, false), PT);
+        let settled = format!("{call:?}");
+        for _ in 0..5 {
+            assert_eq!(call.choose(&[0.003, 0.9], 0.9, false), PT);
+        }
+        assert_eq!(format!("{call:?}"), settled);
+    }
+
+    #[test]
+    fn short_replies_follow_the_call_when_a_long_sentence_changes_its_language() {
+        let mut call = CallLanguage::new(2);
+        assert_eq!(call.choose(&[0.98, 0.01], 4.0, false), PT);
+        assert_eq!(call.choose(&[0.01, 0.97], 4.0, false), EN);
+        assert_eq!(call.choose(&[0.3, 0.2], 0.9, false), EN);
+    }
+
+    #[test]
+    fn until_a_long_sentence_settles_the_call_short_replies_decide_its_language_themselves() {
+        let mut call = CallLanguage::new(2);
+        assert_eq!(call.choose(&[0.02, 0.9], 1.1, false), EN);
+        assert_eq!(call.choose(&[0.9, 0.02], 1.1, false), PT);
+    }
+
+    #[test]
+    fn a_draft_neither_settles_the_call_nor_is_held_to_its_language() {
+        let mut call = CallLanguage::new(2);
+        call.choose(&[0.98, 0.01], 4.0, true);
+        assert_eq!(call.choose(&[0.02, 0.9], 1.1, false), EN);
+        call.choose(&[0.98, 0.01], 4.0, false);
+        assert_eq!(call.choose(&[0.001, 0.99], 1.4, true), EN);
     }
 
     #[test]
