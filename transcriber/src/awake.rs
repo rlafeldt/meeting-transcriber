@@ -8,7 +8,7 @@ unsafe impl Send for KeptAwake {}
 
 impl KeptAwake {
     pub fn during(activity: &str) -> Self {
-        let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep;
+        let options = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical;
         Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &NSString::from_str(activity)))
     }
 }
