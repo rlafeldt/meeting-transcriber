@@ -6,10 +6,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperTokenId,
 };
 
-use crate::language::{CallLanguage, TrackLanguages};
+use crate::language::{CallLanguage, TrackLanguages, enough_to_judge};
 use crate::{RATE, SAMPLE_RATE, Track, config::Config};
 
 const SHORTEST_INPUT: usize = (SAMPLE_RATE as usize * 11) / 10;
@@ -17,6 +17,7 @@ const THREADS: usize = 4;
 const INVENTED_ON_SILENCE: f32 = 0.6;
 const MOST_CHARS_PER_SECOND: f32 = 30.0;
 const CHARS_FOR_A_BLIP: f32 = 20.0;
+const LEAST_SURE_WORD: f32 = 0.15;
 const NEVER_RETRY_BY_SAMPLING: f32 = 0.0;
 
 pub struct Engine {
@@ -45,6 +46,7 @@ impl Engine {
         let state = self.ctx.create_state().map_err(|e| format!("The speech model could not start ({e})."))?;
         Ok(Transcriber {
             state,
+            first_token_that_is_no_word: self.ctx.token_eot(),
             final_waiting,
             languages: config.languages.clone(),
             call_language: CallLanguage::new(config.languages.len()),
@@ -84,6 +86,7 @@ unsafe extern "C" fn a_final_is_waiting(final_waiting: *mut c_void) -> bool {
 
 pub struct Transcriber {
     state: WhisperState,
+    first_token_that_is_no_word: WhisperTokenId,
     final_waiting: Arc<AtomicBool>,
     languages: Vec<String>,
     call_language: CallLanguage,
@@ -112,7 +115,20 @@ impl Transcriber {
             }
         };
         let language = self.languages[chosen].clone();
-        self.run(audio, &language, stoppable)
+        let heard = self.run(audio, &language, stoppable)?;
+        if !preview && guessed(&self.word_probabilities(), speech_s) {
+            return Ok(Outcome::Said(String::new()));
+        }
+        Ok(heard)
+    }
+
+    fn word_probabilities(&self) -> Vec<f32> {
+        let mut probabilities = Vec::new();
+        for segment in self.state.as_iter() {
+            let tokens = (0..segment.n_tokens()).filter_map(|n| segment.get_token(n)).map(|token| token.token_data());
+            probabilities.extend(tokens.filter(|token| token.id < self.first_token_that_is_no_word).map(|token| token.p));
+        }
+        probabilities
     }
 
     fn sounds_like(&mut self, audio: &[f32]) -> Result<Vec<f32>, String> {
@@ -162,6 +178,10 @@ impl Transcriber {
         }
         Ok(Outcome::Said(text.trim().to_string()))
     }
+}
+
+fn guessed(word_probabilities: &[f32], speech_s: f32) -> bool {
+    !enough_to_judge(speech_s) && word_probabilities.iter().any(|p| *p < LEAST_SURE_WORD)
 }
 
 pub fn fits_in(text: &str, speech_s: f32) -> bool {
@@ -243,6 +263,18 @@ mod tests {
 
     fn job(track: Track, id: u64, partial: bool) -> Job {
         Job { track, id, start_s: 0.0, speech_s: 0.0, samples: Vec::new(), partial, asked: Instant::now() }
+    }
+
+    #[test]
+    fn a_short_piece_with_a_word_the_model_only_guessed_gives_no_line() {
+        assert!(guessed(&[0.9, 0.12], 0.9));
+        assert!(!guessed(&[0.9, 0.3], 0.9));
+        assert!(!guessed(&[], 0.9));
+    }
+
+    #[test]
+    fn a_longer_piece_keeps_its_text_whatever_its_least_likely_word() {
+        assert!(!guessed(&[0.9, 0.02], 1.5));
     }
 
     fn humming(pitch: f32, swells_per_second: f32, seconds: f32) -> Vec<f32> {

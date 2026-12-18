@@ -5,7 +5,7 @@ const USUAL_LANGUAGE: f32 = 0.9;
 const DOUBT: f32 = 0.03;
 const ENOUGH_TO_JUDGE_S: f32 = 1.5;
 
-fn enough_to_judge(speech_s: f32) -> bool {
+pub fn enough_to_judge(speech_s: f32) -> bool {
     speech_s >= ENOUGH_TO_JUDGE_S
 }
 
