@@ -302,6 +302,17 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
+    fn a_short_silence_gives_no_line_once_the_call_has_settled_on_a_language() {
+        let config = Config::default();
+        let engine = Engine::load(&config.model).unwrap();
+        let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
+        transcriber.call_language.choose(&[0.98, 0.01], 4.0, false);
+        let silence = vec![0.0; RATE as usize];
+        assert_eq!(transcriber.hear(&silence, Track::Mic, false, false).unwrap(), Outcome::Said(String::new()));
+    }
+
     fn order(queue: &JobQueue) -> Vec<(Track, u64, bool)> {
         std::iter::from_fn(|| queue.next()).map(|j| (j.track, j.id, j.partial)).collect()
     }

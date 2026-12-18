@@ -87,10 +87,7 @@ mod tests {
         let mut call = CallLanguage::new(2);
         sentences
             .iter()
-            .map(|(speech_s, pt, en)| {
-                call = call.after(&[*pt, *en], *speech_s);
-                call.likeliest()
-            })
+            .map(|(speech_s, pt, en)| call.choose(&[*pt, *en], *speech_s, false))
             .collect()
     }
 
