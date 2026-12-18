@@ -9,6 +9,8 @@
   <body data-state="idle">
     <div class="titlebar" data-tauri-drag-region></div>
 
+    <button id="copy" class="copy text-button" aria-live="polite" hidden>Copy transcript</button>
+
     <main id="transcript" tabindex="0" aria-label="Transcript">
       <p id="hint" class="hint"></p>
       <div id="lines" role="log"></div>

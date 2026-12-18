@@ -10,6 +10,7 @@ Speech recognition runs locally (Whisper large-v3 on the GPU). Written in Rust, 
   everything that person said and is recognised on later calls. Your own voice is learned from your calls.
 - The language is followed through the call among the ones you list (Portuguese and English by default), so a short reply
   is not mistaken for another language and a clear switch is still noticed. List your usual language first.
+- "Copy transcript" puts the whole call on the clipboard, during the call or after it, ready to paste into an AI chat.
 - Claude desktop can read the call in progress and search past calls through the bundled MCP server.
 
 Everything is saved under `~/meetings`: transcripts at the top, audio in `recordings/`, the call in progress in `live/`.

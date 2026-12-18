@@ -5,7 +5,10 @@ const el = (id) => document.getElementById(id);
 const transcript = el("transcript");
 const lines = el("lines");
 const toggle = el("toggle");
+const copy = el("copy");
+const COPIED_FOR_MS = 1500;
 const rows = new Map();
+let copiedTimer = null;
 let ticker = null;
 let summary = null;
 let following = true;
@@ -45,6 +48,7 @@ function describe() {
     saving: "Saving",
     saved: summary?.transcript ? "Saved" : recordedAudio() ? "Audio saved" : "Nothing recorded",
   }[state];
+  copy.hidden = !["recording", "saved"].includes(state) || !lines.querySelector(".line:not(.partial)");
   el("hint").hidden = heard;
   el("hint").textContent = {
     idle: idleHint,
@@ -215,6 +219,19 @@ function showLevel({ track, level }) {
   el(`level-${track}`).style.transform = `scaleX(${share})`;
 }
 
+async function copyTranscript() {
+  try {
+    const text = await invoke("transcript_text");
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+    copy.textContent = "Copied";
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copy.textContent = "Copy transcript"), COPIED_FOR_MS);
+  } catch (error) {
+    problem(`The transcript was not copied: ${error}`);
+  }
+}
+
 async function start() {
   toggle.disabled = true;
   try {
@@ -245,6 +262,7 @@ async function stop() {
 }
 
 toggle.addEventListener("click", () => (document.body.dataset.state === "recording" ? stop() : start()));
+copy.addEventListener("click", copyTranscript);
 el("dismiss").addEventListener("click", clearProblems);
 el("open-transcript").addEventListener("click", () => invoke("open_last_call", { reveal: false }));
 el("show-files").addEventListener("click", () => invoke("open_last_call", { reveal: true }));

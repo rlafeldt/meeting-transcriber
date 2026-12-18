@@ -77,8 +77,12 @@ pub fn seconds_by_name<'a>(said: impl Iterator<Item = (&'a str, f32)>) -> Vec<(&
     seconds
 }
 
+fn seconds_by_speaker<'a>(lines: &[&'a Line]) -> Vec<(&'a str, f32)> {
+    seconds_by_name(lines.iter().map(|line| (line.speaker.as_str(), line.speech_s)))
+}
+
 pub fn talk_shares<'a>(lines: &[&'a Line]) -> Vec<(&'a str, u32)> {
-    let mut seconds = seconds_by_name(lines.iter().map(|line| (line.speaker.as_str(), line.speech_s)));
+    let mut seconds = seconds_by_speaker(lines);
     let total: f32 = seconds.iter().map(|(_, s)| s).sum();
     if total <= 0.0 {
         return Vec::new();
@@ -87,14 +91,34 @@ pub fn talk_shares<'a>(lines: &[&'a Line]) -> Vec<(&'a str, u32)> {
     seconds.into_iter().map(|(speaker, s)| (speaker, (s / total * 100.0).round() as u32)).collect()
 }
 
+fn title(started: DateTime<Local>) -> String {
+    format!("Call {}", started.format("%Y-%m-%d %H:%M"))
+}
+
+fn spoken(lines: &[&Line]) -> String {
+    lines.iter().map(|line| format!("[{}] {}: {}\n", clock(line.start_s), line.speaker, line.text)).collect()
+}
+
+pub fn plain_text(started: DateTime<Local>, duration_s: f32, status: Status, lines: &[&Line]) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let duration = match status {
+        Status::Recording => "Duration so far",
+        Status::Complete => "Duration",
+    };
+    let speakers: Vec<&str> = seconds_by_speaker(lines).into_iter().map(|(name, _)| name).collect();
+    Some(format!("{}\n{duration}: {}\nSpeakers: {}\n\n{}", title(started), clock(duration_s), speakers.join("; "), spoken(lines)))
+}
+
 pub fn render(header: &Header, lines: &[&Line]) -> String {
     let status = match header.status {
         Status::Recording => "recording",
         Status::Complete => "complete",
     };
     let mut out = format!(
-        "---\ntitle: Call {}\ndate: {}\nduration: {}\nstatus: {status}\naudio:\n",
-        header.started.format("%Y-%m-%d %H:%M"),
+        "---\ntitle: {}\ndate: {}\nduration: {}\nstatus: {status}\naudio:\n",
+        title(header.started),
         header.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
         clock(header.duration_s),
     );
@@ -113,9 +137,7 @@ pub fn render(header: &Header, lines: &[&Line]) -> String {
         out.push('\n');
     }
     out.push_str("---\n\n");
-    for line in lines {
-        let _ = writeln!(out, "[{}] {}: {}", clock(line.start_s), line.speaker, line.text);
-    }
+    out.push_str(&spoken(lines));
     out
 }
 
