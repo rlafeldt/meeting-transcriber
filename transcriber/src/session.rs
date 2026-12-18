@@ -19,6 +19,7 @@ use crate::meeting::{Meetings, Roster};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
 use crate::store::{self, CallPaths, Header, Line, Status};
+use crate::unthrottled::Unthrottled;
 use crate::voice::{Turn, TurnReader, cut};
 use crate::voices::Voices;
 use crate::{RATE, SAMPLE_RATE, Track};
@@ -178,6 +179,7 @@ impl Session {
         input: Input,
         sink: Sink,
     ) -> Result<Self, String> {
+        let unthrottled = Unthrottled::during("Transcribing a call");
         whisper_rs::install_logging_hooks();
         let started = Local::now();
         let paths = CallPaths::new(&config.meetings_dir, started);
@@ -253,7 +255,10 @@ impl Session {
             let (shared, queue) = (shared.clone(), queue.clone());
             std::thread::Builder::new()
                 .name("transcribe".into())
-                .spawn(move || transcribe(shared, queue, engine))
+                .spawn(move || {
+                    transcribe(shared, queue, engine);
+                    drop(unthrottled);
+                })
                 .expect("transcribe thread")
         };
         Ok(Self { stop, queue, shared, threads, transcribing: Some(transcribing) })

@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use ort::environment::Environment;
 use ort::session::Session;
+use ort::session::builder::AutoDevicePolicy;
 use ort::value::Tensor;
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 
@@ -17,7 +18,7 @@ fn load(model: &Path) -> Result<Session, String> {
         .as_ref()
         .map_err(Clone::clone)?;
     Session::builder(environment)
-        .and_then(|mut builder| builder.commit_from_file(model))
+        .and_then(|builder| builder.with_auto_device(AutoDevicePolicy::PreferCPU)?.commit_from_file(model))
         .map_err(|e| format!("the voice model {} could not be loaded ({e}).", model.display()))
 }
 

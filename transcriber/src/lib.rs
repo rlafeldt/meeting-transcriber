@@ -12,6 +12,7 @@ pub mod session;
 pub mod speakers;
 pub mod store;
 pub mod timing;
+pub mod unthrottled;
 pub mod voice;
 pub mod voices;
 pub mod windows;
