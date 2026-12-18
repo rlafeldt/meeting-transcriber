@@ -6,7 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState, WhisperTokenId,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperSegment, WhisperState,
+    WhisperTokenId,
 };
 
 use crate::language::{CallLanguage, TrackLanguages, enough_to_judge};
@@ -124,11 +125,16 @@ impl Transcriber {
 
     fn word_probabilities(&self) -> Vec<f32> {
         let mut probabilities = Vec::new();
-        for segment in self.state.as_iter() {
-            let tokens = (0..segment.n_tokens()).filter_map(|n| segment.get_token(n)).map(|token| token.token_data());
-            probabilities.extend(tokens.filter(|token| token.id < self.first_token_that_is_no_word).map(|token| token.p));
+        for segment in self.spoken_segments() {
+            let tokens = (0..segment.n_tokens()).filter_map(|n| segment.get_token(n));
+            let words = tokens.filter(|token| token.token_id() < self.first_token_that_is_no_word);
+            probabilities.extend(words.map(|token| token.token_probability()));
         }
         probabilities
+    }
+
+    fn spoken_segments(&self) -> impl Iterator<Item = WhisperSegment<'_>> {
+        self.state.as_iter().filter(|segment| segment.no_speech_probability() <= INVENTED_ON_SILENCE)
     }
 
     fn sounds_like(&mut self, audio: &[f32]) -> Result<Vec<f32>, String> {
@@ -170,10 +176,7 @@ impl Transcriber {
         }
         ran.map_err(|e| format!("One sentence was skipped: transcription failed ({e})."))?;
         let mut text = String::new();
-        for segment in self.state.as_iter() {
-            if segment.no_speech_probability() > INVENTED_ON_SILENCE {
-                continue;
-            }
+        for segment in self.spoken_segments() {
             text.push_str(&segment.to_str_lossy().map_err(|e| format!("One sentence was skipped: its text could not be read ({e})."))?);
         }
         Ok(Outcome::Said(text.trim().to_string()))
