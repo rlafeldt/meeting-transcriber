@@ -17,6 +17,7 @@ const THREADS: usize = 4;
 const INVENTED_ON_SILENCE: f32 = 0.6;
 const MOST_CHARS_PER_SECOND: f32 = 30.0;
 const CHARS_FOR_A_BLIP: f32 = 20.0;
+const NEVER_RETRY_BY_SAMPLING: f32 = 0.0;
 
 pub struct Engine {
     ctx: WhisperContext,
@@ -136,6 +137,7 @@ impl Transcriber {
         params.set_no_context(true);
         params.set_suppress_blank(true);
         params.set_suppress_nst(true);
+        params.set_temperature_inc(NEVER_RETRY_BY_SAMPLING);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -241,6 +243,28 @@ mod tests {
 
     fn job(track: Track, id: u64, partial: bool) -> Job {
         Job { track, id, start_s: 0.0, speech_s: 0.0, samples: Vec::new(), partial, asked: Instant::now() }
+    }
+
+    fn humming(pitch: f32, swells_per_second: f32, seconds: f32) -> Vec<f32> {
+        (0..(seconds * RATE) as usize)
+            .map(|n| {
+                let turn = std::f32::consts::TAU * n as f32 / RATE;
+                let voice: f32 = (1..=8).map(|harmonic| (turn * pitch * harmonic as f32).sin() / harmonic as f32).sum();
+                0.1 * voice * (turn * swells_per_second).sin().max(0.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
+    fn an_unclear_sound_heard_again_in_the_same_session_gives_the_same_text() {
+        let config = Config::default();
+        let engine = Engine::load(&config.model).unwrap();
+        let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
+        for sound in [humming(220.0, 1.5, 1.6), humming(140.0, 4.0, 3.0), humming(180.0, 4.0, 3.0)] {
+            let texts: Vec<Outcome> = (0..6).map(|_| transcriber.hear(&sound, Track::Mic, false, false).unwrap()).collect();
+            assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+        }
     }
 
     fn order(queue: &JobQueue) -> Vec<(Track, u64, bool)> {
