@@ -105,12 +105,13 @@ impl Transcriber {
             samples
         };
         let speech_s = samples.len() as f32 / RATE;
-        let chosen = match self.track_languages.judged(track) {
+        let tracks_own = self.track_languages.judged(track);
+        let chosen = match tracks_own {
             _ if self.languages.len() == 1 => 0,
             Some(language) if preview => language,
             _ => {
                 let sounds_like = self.sounds_like(audio)?;
-                let language = self.call_language.choose(&sounds_like, speech_s, preview);
+                let language = self.call_language.choose(&sounds_like, speech_s, preview, tracks_own);
                 self.track_languages.heard(track, language, speech_s);
                 language
             }
@@ -308,7 +309,7 @@ mod tests {
         let config = Config::default();
         let engine = Engine::load(&config.model).unwrap();
         let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
-        transcriber.call_language.choose(&[0.98, 0.01], 4.0, false);
+        transcriber.call_language.choose(&[0.98, 0.01], 4.0, false, None);
         let silence = vec![0.0; RATE as usize];
         assert_eq!(transcriber.hear(&silence, Track::Mic, false, false).unwrap(), Outcome::Said(String::new()));
     }

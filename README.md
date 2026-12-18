@@ -9,8 +9,8 @@ Speech recognition runs locally (Whisper large-v3 on the GPU). Written in Rust, 
 - People on the other side are told apart by voice. Click a name in the transcript to change it; the name applies to
   everything that person said and is recognised on later calls. Your own voice is learned from your calls.
 - The language is followed through the call among the ones you list (Portuguese and English by default). Once a sentence
-  of 1.5 seconds or more has set it, shorter replies are written in that language, and a switch is noticed at the next
-  sentence that long. List your usual language first.
+  of 1.5 seconds or more has set it, shorter replies are written in that language, unless that side of the call last
+  spoke another one, and a switch is noticed at the next sentence that long. List your usual language first.
 - "Copy transcript" puts the whole call on the clipboard, during the call or after it, ready to paste into an AI chat.
 - Claude desktop can read the call in progress and search past calls through the bundled MCP server.
 
