@@ -12,7 +12,6 @@ use whisper_rs::{WhisperVadContext, WhisperVadContextParams, WhisperVadParams};
 
 use crate::agreement::Agreement;
 use crate::asr::{Job, JobQueue, LazyEngine, Outcome, fits_in};
-use crate::awake::KeptAwake;
 use crate::capture::{self, Captured};
 use crate::config::Config;
 use crate::conversation::{Conversation, Relabel};
@@ -20,6 +19,7 @@ use crate::meeting::{Meetings, Roster};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
 use crate::store::{self, CallPaths, Header, Line, Status};
+use crate::unthrottled::Unthrottled;
 use crate::voice::{Turn, TurnReader, cut};
 use crate::voices::Voices;
 use crate::{RATE, SAMPLE_RATE, Track};
@@ -179,7 +179,7 @@ impl Session {
         input: Input,
         sink: Sink,
     ) -> Result<Self, String> {
-        let kept_awake = KeptAwake::during("Transcribing a call");
+        let unthrottled = Unthrottled::during("Transcribing a call");
         whisper_rs::install_logging_hooks();
         let started = Local::now();
         let paths = CallPaths::new(&config.meetings_dir, started);
@@ -257,7 +257,7 @@ impl Session {
                 .name("transcribe".into())
                 .spawn(move || {
                     transcribe(shared, queue, engine);
-                    drop(kept_awake);
+                    drop(unthrottled);
                 })
                 .expect("transcribe thread")
         };

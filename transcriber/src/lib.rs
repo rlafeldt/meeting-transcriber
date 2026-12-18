@@ -1,6 +1,5 @@
 pub mod agreement;
 pub mod asr;
-pub mod awake;
 pub mod capture;
 pub mod config;
 pub mod conversation;
@@ -13,6 +12,7 @@ pub mod session;
 pub mod speakers;
 pub mod store;
 pub mod timing;
+pub mod unthrottled;
 pub mod voice;
 pub mod voices;
 pub mod windows;
