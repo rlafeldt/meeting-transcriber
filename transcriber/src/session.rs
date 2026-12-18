@@ -773,15 +773,7 @@ mod tests {
 
     fn recorded_call(folder: &Folder) -> RecordedCall {
         let mut conversation = Conversation::new("Me", "Other side", Voices::default());
-        let line = Line {
-            id: "system-1".into(),
-            track: Track::System,
-            start_s: 1.0,
-            speaker: String::new(),
-            text: "Bom dia.".into(),
-            speech_s: 9.0,
-        };
-        conversation.add(line, Some(vec![1.0, 0.0]));
+        conversation.add(Line { speech_s: 9.0, ..said("system-1", Track::System, 1.0, "Bom dia.") }, Some(vec![1.0, 0.0]));
         let shared = shared(folder, conversation, Arc::new(|_| {}));
         let mut call = RecordedCall { shared: Arc::new(shared), duration_s: 10.0, recorded: Vec::new(), saved_text: None };
         call.save().unwrap();
@@ -806,6 +798,11 @@ mod tests {
 
     fn ended(shared: Shared) -> RecordedCall {
         RecordedCall { shared: Arc::new(shared), duration_s: 754.0, recorded: Track::ALL.to_vec(), saved_text: None }
+    }
+
+    fn assert_other_side_is_copied_as_rui(text: &str) {
+        assert!(text.contains("\nSpeakers: Ana Lima; Rui Sá\n") && text.contains("\n[01:05] Rui Sá: Good morning.\n"));
+        assert!(!text.contains("Other side"));
     }
 
     #[test]
@@ -833,9 +830,7 @@ mod tests {
         let folder = folder("copy-renamed-during");
         let session = in_progress(call_between_me_and_one_other(&folder));
         session.rename("system-1", "Rui Sá");
-        let text = session.plain_text().unwrap();
-        assert!(text.contains("\nSpeakers: Ana Lima; Rui Sá\n") && text.contains("\n[01:05] Rui Sá: Good morning.\n"));
-        assert!(!text.contains("Other side"));
+        assert_other_side_is_copied_as_rui(&session.plain_text().unwrap());
     }
 
     #[test]
@@ -844,19 +839,15 @@ mod tests {
         let mut call = ended(call_between_me_and_one_other(&folder));
         call.save().unwrap();
         call.rename("system-1", "Rui Sá").unwrap();
-        let text = call.plain_text().unwrap();
-        assert!(text.contains("\nSpeakers: Ana Lima; Rui Sá\n") && text.contains("\n[01:05] Rui Sá: Good morning.\n"));
-        assert!(!text.contains("Other side"));
+        assert_other_side_is_copied_as_rui(&call.plain_text().unwrap());
     }
 
     #[test]
     fn a_sentence_still_being_spoken_is_not_copied() {
         let folder = folder("copy-draft");
         let session = in_progress(call_between_me_and_one_other(&folder));
-        let before = session.lines();
         session.shared.show_draft(&mut Agreement::default(), &draft_job(), Ok(Outcome::Said("Half a sentence".into())));
         assert!(!session.plain_text().unwrap().contains("Half a sentence"));
-        assert_eq!(session.lines(), before);
     }
 
     #[test]

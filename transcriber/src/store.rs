@@ -77,8 +77,12 @@ pub fn seconds_by_name<'a>(said: impl Iterator<Item = (&'a str, f32)>) -> Vec<(&
     seconds
 }
 
+fn seconds_by_speaker<'a>(lines: &[&'a Line]) -> Vec<(&'a str, f32)> {
+    seconds_by_name(lines.iter().map(|line| (line.speaker.as_str(), line.speech_s)))
+}
+
 pub fn talk_shares<'a>(lines: &[&'a Line]) -> Vec<(&'a str, u32)> {
-    let mut seconds = seconds_by_name(lines.iter().map(|line| (line.speaker.as_str(), line.speech_s)));
+    let mut seconds = seconds_by_speaker(lines);
     let total: f32 = seconds.iter().map(|(_, s)| s).sum();
     if total <= 0.0 {
         return Vec::new();
@@ -103,7 +107,7 @@ pub fn plain_text(started: DateTime<Local>, duration_s: f32, status: Status, lin
         Status::Recording => "Duration so far",
         Status::Complete => "Duration",
     };
-    let speakers: Vec<&str> = seconds_by_name(lines.iter().map(|line| (line.speaker.as_str(), line.speech_s))).into_iter().map(|(name, _)| name).collect();
+    let speakers: Vec<&str> = seconds_by_speaker(lines).into_iter().map(|(name, _)| name).collect();
     Some(format!("{}\n{duration}: {}\nSpeakers: {}\n\n{}", title(started), clock(duration_s), speakers.join("; "), spoken(lines)))
 }
 

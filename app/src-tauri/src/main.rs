@@ -19,15 +19,26 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn begin(&self, start: impl FnOnce() -> Result<Session, String>) -> Result<bool, String> {
+    fn new(config: Config, engine: Arc<LazyEngine>, problems: Vec<String>) -> Self {
+        Self {
+            config,
+            engine,
+            session: Mutex::new(None),
+            saving: Mutex::new(()),
+            last_call: Mutex::new(None),
+            problems: Mutex::new(problems),
+        }
+    }
+
+    fn begin(&self, start: impl FnOnce() -> Result<Session, String>) -> Result<(), String> {
         let _not_saving = not_saving(self)?;
         let mut session = self.session.lock().unwrap();
         if session.is_some() {
-            return Ok(false);
+            return Ok(());
         }
         *session = Some(start()?);
         *self.last_call.lock().unwrap() = None;
-        Ok(true)
+        Ok(())
     }
 
     fn transcript_text(&self) -> Result<Option<String>, String> {
@@ -124,11 +135,11 @@ fn start_recording(handle: &AppHandle) -> Result<(), String> {
     let sink: Sink = Arc::new(move |event| {
         let _ = events.emit("session", event);
     });
-    let began = recorder.begin(|| Session::start(recorder.config.clone(), recorder.engine.clone(), input_from_environment(), sink))?;
-    if began {
+    recorder.begin(|| {
+        let session = Session::start(recorder.config.clone(), recorder.engine.clone(), input_from_environment(), sink)?;
         let _ = handle.emit("started", ());
-    }
-    Ok(())
+        Ok(session)
+    })
 }
 
 fn input_from_environment() -> Input {
@@ -185,14 +196,7 @@ fn main() {
                 })
                 .build(),
         )
-        .manage(Recorder {
-            config,
-            engine: engine.clone(),
-            session: Mutex::new(None),
-            saving: Mutex::new(()),
-            last_call: Mutex::new(None),
-            problems: Mutex::new(problems),
-        })
+        .manage(Recorder::new(config, engine.clone(), problems))
         .invoke_handler(tauri::generate_handler![snapshot, start, stop, open_last_call, rename_speaker, known_names, transcript_text])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -257,14 +261,8 @@ mod tests {
             voice_model: missing,
             ..Config::default()
         };
-        Recorder {
-            engine: Arc::new(LazyEngine::new(config.model.clone())),
-            config,
-            session: Mutex::new(None),
-            saving: Mutex::new(()),
-            last_call: Mutex::new(None),
-            problems: Mutex::new(Vec::new()),
-        }
+        let engine = Arc::new(LazyEngine::new(config.model.clone()));
+        Recorder::new(config, engine, Vec::new())
     }
 
     fn silent_call(recorder: &Recorder) -> Result<Session, String> {
@@ -288,7 +286,7 @@ mod tests {
         *recorder.last_call.lock().unwrap() = Some(silent_call(&recorder).unwrap().stop().unwrap());
         assert_eq!(recorder.begin(|| Err("no microphone".into())), Err("no microphone".into()));
         assert!(recorder.last_call.lock().unwrap().is_some());
-        assert_eq!(recorder.begin(|| silent_call(&recorder)), Ok(true));
+        assert_eq!(recorder.begin(|| silent_call(&recorder)), Ok(()));
         assert!(recorder.last_call.lock().unwrap().is_none());
     }
 }

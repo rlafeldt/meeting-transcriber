@@ -48,8 +48,8 @@ function describe() {
     saving: "Saving",
     saved: summary?.transcript ? "Saved" : recordedAudio() ? "Audio saved" : "Nothing recorded",
   }[state];
-  el("hint").hidden = heard;
   copy.hidden = !["recording", "saved"].includes(state) || !lines.querySelector(".line:not(.partial)");
+  el("hint").hidden = heard;
   el("hint").textContent = {
     idle: idleHint,
     recording: {
