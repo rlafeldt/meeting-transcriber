@@ -1,5 +1,6 @@
 pub mod agreement;
 pub mod asr;
+pub mod awake;
 pub mod capture;
 pub mod config;
 pub mod conversation;
