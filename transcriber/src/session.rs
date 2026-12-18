@@ -82,6 +82,10 @@ impl Shared {
         store::render(&header, &conversation.lines())
     }
 
+    fn plain_text(&self, status: Status, duration_s: f32) -> Option<String> {
+        store::plain_text(self.started, duration_s, status, &self.conversation.lock().unwrap().lines())
+    }
+
     fn save_live(&self, conversation: &Conversation) {
         let text = self.text(Status::Recording, self.t0.elapsed().as_secs_f32(), &Track::ALL, conversation);
         if let Err(e) = store::write_atomic(&self.paths.live, &text) {
@@ -270,6 +274,10 @@ impl Session {
         self.shared.announce(changes, &conversation);
     }
 
+    pub fn plain_text(&self) -> Option<String> {
+        self.shared.plain_text(Status::Recording, self.elapsed_s())
+    }
+
     pub fn elapsed_s(&self) -> f32 {
         self.shared.t0.elapsed().as_secs_f32()
     }
@@ -317,6 +325,10 @@ impl RecordedCall {
 
     pub fn known_names(&self) -> Vec<String> {
         self.shared.conversation.lock().unwrap().known_names()
+    }
+
+    pub fn plain_text(&self) -> Option<String> {
+        self.shared.plain_text(Status::Complete, self.duration_s)
     }
 
     pub fn rename(&mut self, line_id: &str, to: &str) -> Result<(), String> {
@@ -774,6 +786,85 @@ mod tests {
         let mut call = RecordedCall { shared: Arc::new(shared), duration_s: 10.0, recorded: Vec::new(), saved_text: None };
         call.save().unwrap();
         call
+    }
+
+    fn said(id: &str, track: Track, start_s: f32, text: &str) -> Line {
+        Line { id: id.into(), track, start_s, speaker: String::new(), text: text.into(), speech_s: 5.0 }
+    }
+
+    fn call_between_me_and_one_other(folder: &Folder) -> Shared {
+        let mut conversation = Conversation::new("Ana Lima", "Other side", Voices::default());
+        conversation.add(said("mic-1", Track::Mic, 0.0, "Bom dia."), Some(vec![0.0, 1.0]));
+        conversation.add(said("system-1", Track::System, 65.0, "Good morning."), Some(vec![1.0, 0.0]));
+        let started = chrono::TimeZone::with_ymd_and_hms(&Local, 2026, 3, 9, 14, 5, 7).unwrap();
+        Shared { started, ..shared(folder, conversation, Arc::new(|_| {})) }
+    }
+
+    fn in_progress(shared: Shared) -> Session {
+        Session { stop: Arc::default(), queue: Arc::default(), shared: Arc::new(shared), threads: Vec::new(), transcribing: None }
+    }
+
+    fn ended(shared: Shared) -> RecordedCall {
+        RecordedCall { shared: Arc::new(shared), duration_s: 754.0, recorded: Track::ALL.to_vec(), saved_text: None }
+    }
+
+    #[test]
+    fn a_finished_call_is_copied_whole_without_front_matter_or_audio_paths() {
+        let folder = folder("copy-finished");
+        assert_eq!(
+            ended(call_between_me_and_one_other(&folder)).plain_text().unwrap(),
+            "Call 2026-03-09 14:05\nDuration: 12:34\nSpeakers: Ana Lima; Other side\n\n[00:00] Ana Lima: Bom dia.\n[01:05] Other side: Good morning.\n"
+        );
+    }
+
+    #[test]
+    fn a_call_in_progress_is_copied_up_to_now_and_says_it_is_not_over() {
+        let folder = folder("copy-in-progress");
+        let mut shared = call_between_me_and_one_other(&folder);
+        shared.t0 = Instant::now() - Duration::from_secs(90);
+        assert_eq!(
+            in_progress(shared).plain_text().unwrap(),
+            "Call 2026-03-09 14:05\nDuration so far: 01:30\nSpeakers: Ana Lima; Other side\n\n[00:00] Ana Lima: Bom dia.\n[01:05] Other side: Good morning.\n"
+        );
+    }
+
+    #[test]
+    fn a_speaker_renamed_during_the_call_is_copied_under_the_new_name() {
+        let folder = folder("copy-renamed-during");
+        let session = in_progress(call_between_me_and_one_other(&folder));
+        session.rename("system-1", "Rui Sá");
+        let text = session.plain_text().unwrap();
+        assert!(text.contains("\nSpeakers: Ana Lima; Rui Sá\n") && text.contains("\n[01:05] Rui Sá: Good morning.\n"));
+        assert!(!text.contains("Other side"));
+    }
+
+    #[test]
+    fn a_speaker_renamed_after_the_call_is_copied_under_the_new_name() {
+        let folder = folder("copy-renamed-after");
+        let mut call = ended(call_between_me_and_one_other(&folder));
+        call.save().unwrap();
+        call.rename("system-1", "Rui Sá").unwrap();
+        let text = call.plain_text().unwrap();
+        assert!(text.contains("\nSpeakers: Ana Lima; Rui Sá\n") && text.contains("\n[01:05] Rui Sá: Good morning.\n"));
+        assert!(!text.contains("Other side"));
+    }
+
+    #[test]
+    fn a_sentence_still_being_spoken_is_not_copied() {
+        let folder = folder("copy-draft");
+        let session = in_progress(call_between_me_and_one_other(&folder));
+        let before = session.lines();
+        session.shared.show_draft(&mut Agreement::default(), &draft_job(), Ok(Outcome::Said("Half a sentence".into())));
+        assert!(!session.plain_text().unwrap().contains("Half a sentence"));
+        assert_eq!(session.lines(), before);
+    }
+
+    #[test]
+    fn a_call_where_nobody_has_spoken_gives_nothing_to_copy() {
+        let folder = folder("copy-empty");
+        let nobody = || shared(&folder, Conversation::new("Ana Lima", "Other side", Voices::default()), Arc::new(|_| {}));
+        assert_eq!(in_progress(nobody()).plain_text(), None);
+        assert_eq!(ended(nobody()).plain_text(), None);
     }
 
     fn folder(tag: &str) -> Folder {

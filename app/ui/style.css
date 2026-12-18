@@ -147,6 +147,8 @@ main {
 
 .line.partial p { color: var(--muted); }
 
+.copy { position: absolute; top: 8px; right: 16px; }
+
 .latest {
   position: absolute;
   left: 50%;

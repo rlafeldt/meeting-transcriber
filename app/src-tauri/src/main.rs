@@ -18,6 +18,27 @@ struct Recorder {
     problems: Mutex<Vec<String>>,
 }
 
+impl Recorder {
+    fn begin(&self, start: impl FnOnce() -> Result<Session, String>) -> Result<bool, String> {
+        let _not_saving = not_saving(self)?;
+        let mut session = self.session.lock().unwrap();
+        if session.is_some() {
+            return Ok(false);
+        }
+        *session = Some(start()?);
+        *self.last_call.lock().unwrap() = None;
+        Ok(true)
+    }
+
+    fn transcript_text(&self) -> Result<Option<String>, String> {
+        let _not_saving = not_saving(self)?;
+        if let Some(session) = self.session.lock().unwrap().as_ref() {
+            return Ok(session.plain_text());
+        }
+        Ok(self.last_call.lock().unwrap().as_ref().and_then(RecordedCall::plain_text))
+    }
+}
+
 #[derive(serde::Serialize)]
 struct Snapshot {
     recording: bool,
@@ -82,6 +103,11 @@ fn known_names(recorder: tauri::State<Recorder>) -> Vec<String> {
     recorder.last_call.lock().unwrap().as_ref().map(RecordedCall::known_names).unwrap_or_default()
 }
 
+#[tauri::command]
+fn transcript_text(recorder: tauri::State<Recorder>) -> Result<Option<String>, String> {
+    recorder.transcript_text()
+}
+
 const STILL_SAVING: &str = "The call that just ended is still being saved. Try again in a moment.";
 
 fn not_saving(recorder: &Recorder) -> Result<MutexGuard<'_, ()>, String> {
@@ -94,22 +120,14 @@ fn not_saving(recorder: &Recorder) -> Result<MutexGuard<'_, ()>, String> {
 
 fn start_recording(handle: &AppHandle) -> Result<(), String> {
     let recorder = handle.state::<Recorder>();
-    let _not_saving = not_saving(&recorder)?;
-    let mut session = recorder.session.lock().unwrap();
-    if session.is_some() {
-        return Ok(());
-    }
     let events = handle.clone();
     let sink: Sink = Arc::new(move |event| {
         let _ = events.emit("session", event);
     });
-    *session = Some(Session::start(
-        recorder.config.clone(),
-        recorder.engine.clone(),
-        input_from_environment(),
-        sink,
-    )?);
-    let _ = handle.emit("started", ());
+    let began = recorder.begin(|| Session::start(recorder.config.clone(), recorder.engine.clone(), input_from_environment(), sink))?;
+    if began {
+        let _ = handle.emit("started", ());
+    }
     Ok(())
 }
 
@@ -175,7 +193,7 @@ fn main() {
             last_call: Mutex::new(None),
             problems: Mutex::new(problems),
         })
-        .invoke_handler(tauri::generate_handler![snapshot, start, stop, open_last_call, rename_speaker, known_names])
+        .invoke_handler(tauri::generate_handler![snapshot, start, stop, open_last_call, rename_speaker, known_names, transcript_text])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -209,4 +227,68 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folder(tag: &str) -> Folder {
+        Folder(std::env::temp_dir().join(format!("transcriber-app-{tag}-{}", std::process::id())))
+    }
+
+    fn recorder(folder: &Folder) -> Recorder {
+        let missing = folder.0.join("missing");
+        let config = Config {
+            meetings_dir: folder.0.clone(),
+            voices_file: missing.clone(),
+            model: missing.clone(),
+            vad_model: missing.clone(),
+            turn_model: missing.clone(),
+            voice_model: missing,
+            ..Config::default()
+        };
+        Recorder {
+            engine: Arc::new(LazyEngine::new(config.model.clone())),
+            config,
+            session: Mutex::new(None),
+            saving: Mutex::new(()),
+            last_call: Mutex::new(None),
+            problems: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn silent_call(recorder: &Recorder) -> Result<Session, String> {
+        let nothing = recorder.config.meetings_dir.join("nothing.wav");
+        let input = Input::Files { mic: nothing.clone(), system: nothing };
+        Session::start(recorder.config.clone(), recorder.engine.clone(), input, Arc::new(|_| {}))
+    }
+
+    #[test]
+    fn copying_while_the_call_is_being_saved_is_refused_at_once() {
+        let folder = folder("saving");
+        let recorder = recorder(&folder);
+        let _saving = recorder.saving.lock().unwrap();
+        assert_eq!(recorder.transcript_text(), Err(STILL_SAVING.into()));
+    }
+
+    #[test]
+    fn a_new_call_forgets_the_last_one_so_a_failed_save_cannot_open_or_copy_the_wrong_call() {
+        let folder = folder("forgets");
+        let recorder = recorder(&folder);
+        *recorder.last_call.lock().unwrap() = Some(silent_call(&recorder).unwrap().stop().unwrap());
+        assert_eq!(recorder.begin(|| Err("no microphone".into())), Err("no microphone".into()));
+        assert!(recorder.last_call.lock().unwrap().is_some());
+        assert_eq!(recorder.begin(|| silent_call(&recorder)), Ok(true));
+        assert!(recorder.last_call.lock().unwrap().is_none());
+    }
 }
