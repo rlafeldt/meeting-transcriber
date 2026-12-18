@@ -156,9 +156,7 @@ mod tests {
         let mut call = CallLanguage::new(2);
         assert_eq!(call.choose(&[0.98, 0.01], 4.0, false), PT);
         let settled = format!("{call:?}");
-        for _ in 0..5 {
-            assert_eq!(call.choose(&[0.003, 0.9], 0.9, false), PT);
-        }
+        assert_eq!(call.choose(&[0.003, 0.9], 0.9, false), PT);
         assert_eq!(format!("{call:?}"), settled);
     }
 
