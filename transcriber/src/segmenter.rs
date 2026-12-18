@@ -9,6 +9,7 @@ pub struct Tuning {
     pub end_silence: f32,
     pub keep_when_silent: f32,
     pub partial_min_speech: f32,
+    pub open_segment_gap: f32,
     pub longest_sentence: f32,
     pub same_turn_gap: f32,
 }
@@ -18,7 +19,8 @@ impl Default for Tuning {
         Self {
             end_silence: 0.6,
             keep_when_silent: 0.5,
-            partial_min_speech: 1.2,
+            partial_min_speech: 0.7,
+            open_segment_gap: 0.2,
             longest_sentence: 20.0,
             same_turn_gap: 0.8,
         }
@@ -55,8 +57,14 @@ pub fn decide(speech: &[Speech], buffered: f32, tuning: &Tuning) -> Decision {
             _ => finalize.push(*part),
         }
     }
-    let ongoing_from = (still_talking && buffered - last.start >= tuning.partial_min_speech)
-        .then_some(last.start);
+    let mut talking_since = last.start;
+    if still_talking
+        && let Some(turn) = finalize.pop_if(|turn| last.start - turn.end < tuning.same_turn_gap && buffered - turn.start <= tuning.longest_sentence)
+    {
+        talking_since = turn.start;
+    }
+    let segment_closed = buffered - last.end > tuning.open_segment_gap;
+    let ongoing_from = (still_talking && !segment_closed && buffered - talking_since >= tuning.partial_min_speech).then_some(talking_since);
     let drop_before = finalize.last().map_or(0.0, |turn| turn.end);
     Decision { finalize, drop_before, ongoing_from }
 }
@@ -100,6 +108,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_that_runs_on_after_a_short_pause_waits_for_the_rest() {
+        let running_on = decide(&[s(0.2, 2.9), s(3.3, 4.5)], 4.6, &Tuning::default());
+        assert_eq!(running_on, Decision { finalize: Vec::new(), drop_before: 0.0, ongoing_from: Some(0.2) });
+        let paused = decide(&[s(0.2, 2.9), s(3.3, 4.5)], 5.3, &Tuning::default());
+        assert_eq!(paused.finalize, [s(0.2, 4.5)]);
+    }
+
+    #[test]
+    fn only_the_sentence_right_before_waits_for_what_is_being_said() {
+        let d = decide(&[s(0.2, 1.5), s(3.0, 5.0), s(5.4, 6.9)], 7.0, &Tuning::default());
+        assert_eq!(d, Decision { finalize: vec![s(0.2, 1.5)], drop_before: 1.5, ongoing_from: Some(3.0) });
+    }
+
+    #[test]
+    fn someone_who_keeps_running_on_is_still_cut_at_the_limit() {
+        let d = decide(&[s(1.0, 20.5), s(20.9, 21.9)], 22.0, &Tuning::default());
+        assert_eq!(d.finalize, [s(1.0, 20.5)]);
+        assert_eq!(d.ongoing_from, Some(20.9));
+    }
+
+    #[test]
     fn a_sentence_that_never_pauses_is_cut_at_the_limit() {
         let d = decide(&[s(1.0, 21.9)], 22.0, &Tuning::default());
         assert_eq!(d.finalize, [s(1.0, 21.9)]);
@@ -122,8 +151,32 @@ mod tests {
     }
 
     #[test]
+    fn seven_tenths_of_a_second_of_speech_get_a_preview() {
+        let d = decide(&[s(0.2, 0.9)], 0.95, &Tuning::default());
+        assert_eq!(d.ongoing_from, Some(0.2));
+    }
+
+    #[test]
+    fn a_draft_is_asked_while_the_speech_detectors_segment_is_open_but_not_once_it_has_closed_it() {
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.003, &Tuning::default()).ongoing_from, Some(0.2));
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.35, &Tuning::default()).ongoing_from, None);
+    }
+
+    #[test]
+    fn a_sentence_whose_segment_has_closed_is_still_finalized_after_six_tenths_of_silence() {
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.35, &Tuning::default()).finalize, []);
+        assert_eq!(decide(&[s(0.2, 2.0)], 2.65, &Tuning::default()).finalize, [s(0.2, 2.0)]);
+    }
+
+    #[test]
+    fn a_speaker_who_resumes_after_the_segment_closed_gets_drafts_again() {
+        let d = decide(&[s(0.2, 2.0), s(2.45, 3.0)], 3.0, &Tuning::default());
+        assert_eq!((d.finalize, d.ongoing_from), (Vec::new(), Some(0.2)));
+    }
+
+    #[test]
     fn a_just_started_word_gets_no_preview() {
-        let d = decide(&[s(0.2, 0.9)], 1.0, &Tuning::default());
+        let d = decide(&[s(0.2, 0.7)], 0.8, &Tuning::default());
         assert_eq!(d.ongoing_from, None);
     }
 }

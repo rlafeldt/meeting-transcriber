@@ -1,12 +1,16 @@
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
 
-use crate::{RATE, SAMPLE_RATE, Track, config::Config, language::CallLanguage};
+use crate::language::{CallLanguage, TrackLanguages};
+use crate::{RATE, SAMPLE_RATE, Track, config::Config};
 
 const SHORTEST_INPUT: usize = (SAMPLE_RATE as usize * 11) / 10;
 const THREADS: usize = 4;
@@ -36,12 +40,14 @@ impl Engine {
             .map_err(|e| format!("The speech model could not be loaded ({e})."))
     }
 
-    pub fn transcriber(&self, config: &Config) -> Result<Transcriber, String> {
+    pub fn transcriber(&self, config: &Config, final_waiting: Arc<AtomicBool>) -> Result<Transcriber, String> {
         let state = self.ctx.create_state().map_err(|e| format!("The speech model could not start ({e})."))?;
         Ok(Transcriber {
             state,
+            final_waiting,
             languages: config.languages.clone(),
             call_language: CallLanguage::new(config.languages.len()),
+            track_languages: TrackLanguages::default(),
         })
     }
 }
@@ -65,14 +71,26 @@ impl LazyEngine {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Said(String),
+    StoppedForAFinal,
+}
+
+unsafe extern "C" fn a_final_is_waiting(final_waiting: *mut c_void) -> bool {
+    unsafe { (*final_waiting.cast::<AtomicBool>()).load(Ordering::Relaxed) }
+}
+
 pub struct Transcriber {
     state: WhisperState,
+    final_waiting: Arc<AtomicBool>,
     languages: Vec<String>,
     call_language: CallLanguage,
+    track_languages: TrackLanguages,
 }
 
 impl Transcriber {
-    pub fn hear(&mut self, samples: &[f32], preview: bool) -> Result<String, String> {
+    pub fn hear(&mut self, samples: &[f32], track: Track, preview: bool, stoppable: bool) -> Result<Outcome, String> {
         let mut padded;
         let audio = if samples.len() < SHORTEST_INPUT {
             padded = samples.to_vec();
@@ -81,15 +99,19 @@ impl Transcriber {
         } else {
             samples
         };
-        let mut language = self.call_language.clone();
-        if self.languages.len() > 1 && !(preview && language.heard_anything()) {
-            language = language.after(&self.sounds_like(audio)?, samples.len() as f32 / RATE);
-        }
-        let chosen = self.languages[language.likeliest()].clone();
-        if !preview {
-            self.call_language = language;
-        }
-        self.run(audio, &chosen)
+        let speech_s = samples.len() as f32 / RATE;
+        let chosen = match self.track_languages.judged(track) {
+            _ if self.languages.len() == 1 => 0,
+            Some(language) if preview => language,
+            _ => {
+                let sounds_like = self.sounds_like(audio)?;
+                let language = self.call_language.choose(&sounds_like, speech_s, preview);
+                self.track_languages.heard(track, language, speech_s);
+                language
+            }
+        };
+        let language = self.languages[chosen].clone();
+        self.run(audio, &language, stoppable)
     }
 
     fn sounds_like(&mut self, audio: &[f32]) -> Result<Vec<f32>, String> {
@@ -104,7 +126,11 @@ impl Transcriber {
         Ok(self.languages.iter().map(score).collect())
     }
 
-    fn run(&mut self, audio: &[f32], language: &str) -> Result<String, String> {
+    fn run(&mut self, audio: &[f32], language: &str, stoppable: bool) -> Result<Outcome, String> {
+        let stopped = || stoppable && self.final_waiting.load(Ordering::Relaxed);
+        if stopped() {
+            return Ok(Outcome::StoppedForAFinal);
+        }
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_language(Some(language));
         params.set_no_context(true);
@@ -114,7 +140,17 @@ impl Transcriber {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        self.state.full(params, audio).map_err(|e| format!("One sentence was skipped: transcription failed ({e})."))?;
+        if stoppable {
+            unsafe {
+                params.set_abort_callback(Some(a_final_is_waiting));
+                params.set_abort_callback_user_data(Arc::as_ptr(&self.final_waiting).cast_mut().cast());
+            }
+        }
+        let ran = self.state.full(params, audio);
+        if ran.is_err() && stopped() {
+            return Ok(Outcome::StoppedForAFinal);
+        }
+        ran.map_err(|e| format!("One sentence was skipped: transcription failed ({e})."))?;
         let mut text = String::new();
         for segment in self.state.as_iter() {
             if segment.no_speech_probability() > INVENTED_ON_SILENCE {
@@ -122,7 +158,7 @@ impl Transcriber {
             }
             text.push_str(&segment.to_str_lossy().map_err(|e| format!("One sentence was skipped: its text could not be read ({e})."))?);
         }
-        Ok(text.trim().to_string())
+        Ok(Outcome::Said(text.trim().to_string()))
     }
 }
 
@@ -138,12 +174,14 @@ pub struct Job {
     pub speech_s: f32,
     pub samples: Vec<f32>,
     pub partial: bool,
+    pub asked: Instant,
 }
 
 #[derive(Default)]
 struct Waiting {
     finals: VecDeque<Job>,
     previews: [Option<Job>; 2],
+    next_preview_track: usize,
     closed: bool,
 }
 
@@ -151,9 +189,14 @@ struct Waiting {
 pub struct JobQueue {
     waiting: Mutex<Waiting>,
     wake: Condvar,
+    final_waiting: Arc<AtomicBool>,
 }
 
 impl JobQueue {
+    pub fn final_waiting(&self) -> Arc<AtomicBool> {
+        self.final_waiting.clone()
+    }
+
     pub fn push(&self, job: Job) {
         let mut waiting = self.waiting.lock().unwrap();
         let slot = job.track.index();
@@ -162,6 +205,7 @@ impl JobQueue {
         } else {
             waiting.previews[slot] = None;
             waiting.finals.push_back(job);
+            self.final_waiting.store(true, Ordering::Relaxed);
         }
         self.wake.notify_one();
     }
@@ -175,12 +219,15 @@ impl JobQueue {
         let mut waiting = self.waiting.lock().unwrap();
         loop {
             if let Some(job) = waiting.finals.pop_front() {
+                self.final_waiting.store(!waiting.finals.is_empty(), Ordering::Relaxed);
                 return Some(job);
             }
             if waiting.closed {
                 return None;
             }
-            if let Some(job) = waiting.previews.iter_mut().find_map(Option::take) {
+            let first = waiting.next_preview_track;
+            if let Some(job) = [first, 1 - first].into_iter().find_map(|slot| waiting.previews[slot].take()) {
+                waiting.next_preview_track = 1 - job.track.index();
                 return Some(job);
             }
             waiting = self.wake.wait(waiting).unwrap();
@@ -193,7 +240,7 @@ mod tests {
     use super::*;
 
     fn job(track: Track, id: u64, partial: bool) -> Job {
-        Job { track, id, start_s: 0.0, speech_s: 0.0, samples: Vec::new(), partial }
+        Job { track, id, start_s: 0.0, speech_s: 0.0, samples: Vec::new(), partial, asked: Instant::now() }
     }
 
     fn order(queue: &JobQueue) -> Vec<(Track, u64, bool)> {
@@ -222,6 +269,42 @@ mod tests {
         queue.push(job(Track::Mic, 1, true));
         queue.push(job(Track::Mic, 2, true));
         assert_eq!(queue.next().map(|j| j.id), Some(2));
+    }
+
+    #[test]
+    fn a_track_gets_its_preview_while_the_other_keeps_sending_newer_ones() {
+        let queue = JobQueue::default();
+        queue.push(job(Track::Mic, 1, true));
+        queue.push(job(Track::System, 1, true));
+        assert_eq!(queue.next().map(|j| (j.track, j.id)), Some((Track::Mic, 1)));
+        queue.push(job(Track::Mic, 2, true));
+        assert_eq!(queue.next().map(|j| (j.track, j.id)), Some((Track::System, 1)));
+        assert_eq!(queue.next().map(|j| (j.track, j.id)), Some((Track::Mic, 2)));
+    }
+
+    #[test]
+    fn a_running_draft_is_told_to_stop_from_the_moment_a_final_is_queued_until_the_last_one_is_taken() {
+        let queue = JobQueue::default();
+        let final_waiting = queue.final_waiting();
+        queue.push(job(Track::Mic, 1, true));
+        assert!(!final_waiting.load(Ordering::Relaxed));
+        queue.push(job(Track::System, 1, false));
+        queue.push(job(Track::Mic, 1, false));
+        assert!(final_waiting.load(Ordering::Relaxed));
+        assert_eq!(queue.next().map(|j| j.track), Some(Track::System));
+        assert!(final_waiting.load(Ordering::Relaxed));
+        assert_eq!(queue.next().map(|j| j.track), Some(Track::Mic));
+        assert!(!final_waiting.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_stop_signal_whisper_reads_is_the_queues_final_waiting_flag() {
+        let queue = JobQueue::default();
+        let final_waiting = queue.final_waiting();
+        let read = || unsafe { a_final_is_waiting(Arc::as_ptr(&final_waiting).cast_mut().cast()) };
+        assert!(!read());
+        queue.push(job(Track::Mic, 1, false));
+        assert!(read());
     }
 
     #[test]

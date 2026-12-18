@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams, WhisperVadParams};
 
-use crate::asr::{Job, JobQueue, LazyEngine, fits_in};
+use crate::agreement::Agreement;
+use crate::asr::{Job, JobQueue, LazyEngine, Outcome, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
 use crate::conversation::{Conversation, Relabel};
@@ -22,9 +23,9 @@ use crate::voice::{Turn, TurnReader, cut};
 use crate::voices::Voices;
 use crate::{RATE, SAMPLE_RATE, Track};
 
-const SENTENCE_PADDING: f32 = 0.15;
+pub const SENTENCE_PADDING: f32 = 0.15;
 const ANALYSIS_INTERVAL: Duration = Duration::from_millis(400);
-const PREVIEW_INTERVAL: Duration = Duration::from_millis(2500);
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(1000);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(150);
 const HEADER_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const SOUND_CHECK_AFTER: Duration = Duration::from_secs(4);
@@ -35,7 +36,9 @@ const LONGEST_REST_BETWEEN_MEETING_CHECKS: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Line { id: String, track: Track, speaker: String, start_s: f32, text: String, partial: bool },
+    Line { id: String, track: Track, speaker: String, start_s: f32, end_s: f32, text: String, partial: bool },
+    Heard { id: String, track: Track, partial: bool, start_s: f32, draft: String, calls: usize, waited_s: f32, busy_s: f32, stopped: bool },
+    DraftHeld { id: String, track: Track },
     Speakers { relabels: Vec<Relabel>, unnamed: Vec<String> },
     Level { track: Track, level: f32 },
     Notice { message: String },
@@ -97,14 +100,31 @@ impl Shared {
             track: job.track,
             speaker,
             start_s: job.start_s,
+            end_s: job.start_s + job.samples.len() as f32 / RATE,
             text,
             partial: true,
         });
     }
 
+    fn show_draft(&self, agreement: &mut Agreement, job: &Job, heard: Result<Outcome, String>) -> Outcome {
+        match heard {
+            Ok(Outcome::Said(text)) => {
+                let (shown, _) = agreement.show(job.id, job.start_s, &text);
+                self.show_preview(job, shown);
+                Outcome::Said(text)
+            }
+            Ok(Outcome::StoppedForAFinal) => Outcome::StoppedForAFinal,
+            Err(e) => {
+                self.notice(e);
+                Outcome::Said(String::new())
+            }
+        }
+    }
+
     fn show_turn(&self, job: &Job, n: usize, turn: Turn, speech_s: f32, text: String) {
         let id = line_id(job, n);
         let start_s = job.start_s + turn.speech.start;
+        let end_s = job.start_s + turn.speech.end;
         let mut speaker = String::new();
         if !text.is_empty() {
             let mut conversation = self.conversation.lock().unwrap();
@@ -114,7 +134,7 @@ impl Shared {
             self.save_live(&conversation);
             self.announce(changes, &conversation);
         }
-        (self.sink)(Event::Line { id, track: job.track, speaker, start_s, text, partial: false });
+        (self.sink)(Event::Line { id, track: job.track, speaker, start_s, end_s, text, partial: false });
     }
 
     fn remember_voices(&self, conversation: &Conversation) {
@@ -332,37 +352,63 @@ impl Drop for Session {
 }
 
 fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>) {
-    let mut transcriber = match engine.get().and_then(|e| e.transcriber(&shared.config)) {
+    let mut transcriber = match engine.get().and_then(|e| e.transcriber(&shared.config, queue.final_waiting())) {
         Ok(transcriber) => Some(transcriber),
         Err(e) => {
             shared.notice(format!("{e} Audio is still being recorded."));
             None
         }
     };
+    let mut agreements: [Agreement; 2] = Default::default();
     let mut reader = TurnReader::load(&shared.config.turn_model, &shared.config.voice_model)
         .map_err(|e| shared.notice(format!("Speakers are not told apart: {e}")))
         .ok();
     while let Some(job) = queue.next() {
         let Some(transcriber) = transcriber.as_mut() else { continue };
+        let began = Instant::now();
+        let mut calls = 0;
+        let mut draft = Outcome::Said(String::new());
+        let stoppable = stoppable(&job, &agreements[job.track.index()]);
         let mut hear = |samples: &[f32], speech_s: f32| {
-            let text = transcriber.hear(samples, job.partial)?;
-            Ok::<_, String>(if fits_in(&text, speech_s) { text } else { String::new() })
+            calls += 1;
+            Ok::<_, String>(match transcriber.hear(samples, job.track, job.partial, stoppable)? {
+                Outcome::Said(text) if !fits_in(&text, speech_s) => Outcome::Said(String::new()),
+                outcome => outcome,
+            })
         };
         if job.partial {
-            match hear(&job.samples, job.speech_s) {
-                Ok(text) => shared.show_preview(&job, text),
-                Err(e) => shared.notice(e),
-            }
-            continue;
-        }
-        for (n, turn) in turns_in(&job, reader.as_mut(), &shared).into_iter().enumerate() {
-            let speech_s = (turn.speech.end - turn.speech.start).min(job.speech_s);
-            match hear(cut(&job.samples, turn.speech), speech_s) {
-                Ok(text) => shared.show_turn(&job, n, turn, speech_s, text),
-                Err(e) => shared.notice(e),
+            draft = shared.show_draft(&mut agreements[job.track.index()], &job, hear(&job.samples, job.speech_s));
+        } else {
+            for (n, turn) in turns_in(&job, reader.as_mut(), &shared).into_iter().enumerate() {
+                let speech_s = (turn.speech.end - turn.speech.start).min(job.speech_s);
+                match hear(cut(&job.samples, turn.speech), speech_s) {
+                    Ok(Outcome::Said(text)) => shared.show_turn(&job, n, turn, speech_s, text),
+                    Ok(Outcome::StoppedForAFinal) => unreachable!("only drafts are stopped for a final"),
+                    Err(e) => shared.notice(e),
+                }
             }
         }
+        let stopped = draft == Outcome::StoppedForAFinal;
+        let draft = match draft {
+            Outcome::Said(text) => text,
+            Outcome::StoppedForAFinal => String::new(),
+        };
+        (shared.sink)(Event::Heard {
+            id: line_id(&job, 0),
+            track: job.track,
+            partial: job.partial,
+            start_s: job.start_s,
+            draft,
+            calls,
+            waited_s: began.duration_since(job.asked).as_secs_f32(),
+            busy_s: began.elapsed().as_secs_f32(),
+            stopped,
+        });
     }
+}
+
+fn stoppable(job: &Job, agreement: &Agreement) -> bool {
+    job.partial && agreement.shows_text(job.id, job.start_s)
 }
 
 fn follow_meeting(shared: Arc<Shared>, stop: Arc<AtomicBool>) {
@@ -412,6 +458,10 @@ fn keep_if_recorded(wav: &Path) -> bool {
     recorded
 }
 
+fn preview_due(last: Option<(u64, Instant)>, line: u64, now: Instant) -> bool {
+    last.is_none_or(|(previewed, at)| previewed != line || now.duration_since(at) >= PREVIEW_INTERVAL)
+}
+
 fn sound_problem(track: Track, receiving: bool, heard_signal: bool) -> Option<&'static str> {
     match (track, receiving, heard_signal) {
         (Track::Mic, false, _) => Some("Your microphone is not being recorded yet. If macOS is asking for access, choose Allow."),
@@ -438,7 +488,8 @@ struct TrackWorker {
     next_id: u64,
     realign: bool,
     last_analysis: Instant,
-    last_preview: Instant,
+    last_preview: Option<(u64, Instant)>,
+    last_held: Option<(u64, Instant)>,
     last_level: Instant,
     last_header_flush: Instant,
 }
@@ -469,7 +520,8 @@ impl TrackWorker {
             next_id: 1,
             realign: true,
             last_analysis: now,
-            last_preview: now,
+            last_preview: None,
+            last_held: None,
             last_level: now,
             last_header_flush: now,
         }
@@ -583,13 +635,20 @@ impl TrackWorker {
         self.last_analysis = Instant::now();
         let buffered = self.pending.len() as f32 / RATE;
         let speech = self.detect();
-        let decision = decide(&speech, buffered, &Tuning::default());
+        let tuning = Tuning::default();
+        let decision = decide(&speech, buffered, &tuning);
+        let draft_held = decision.ongoing_from.is_none()
+            && decide(&speech, buffered, &Tuning { open_segment_gap: f32::INFINITY, ..tuning }).ongoing_from.is_some();
         self.submit_finished(&decision.finalize);
+        let due = preview_due(self.last_preview, self.next_id, Instant::now());
         if let Some(from) = decision.ongoing_from
-            && self.last_preview.elapsed() >= PREVIEW_INTERVAL
+            && due
         {
-            self.last_preview = Instant::now();
+            self.last_preview = Some((self.next_id, Instant::now()));
             self.submit(from, buffered, true);
+        } else if draft_held && preview_due([self.last_preview, self.last_held].into_iter().flatten().max_by_key(|(_, at)| *at), self.next_id, Instant::now()) {
+            self.last_held = Some((self.next_id, Instant::now()));
+            (self.shared.sink)(Event::DraftHeld { id: format!("{}-{}", self.track.file_tag(), self.next_id), track: self.track });
         }
         self.drop_front((decision.drop_before * RATE) as usize);
         self.analysed = self.pending.len();
@@ -640,6 +699,7 @@ impl TrackWorker {
             speech_s: end - start,
             samples: self.pending[from..to].to_vec(),
             partial,
+            asked: Instant::now(),
         });
     }
 
@@ -663,6 +723,15 @@ mod tests {
         assert!(sound_problem(Track::System, false, false).unwrap().contains("Allow"));
     }
 
+    #[test]
+    fn a_new_sentence_gets_its_first_preview_without_waiting_for_the_last_ones_timer() {
+        let shown = Instant::now();
+        assert!(!preview_due(Some((3, shown)), 3, shown + PREVIEW_INTERVAL / 2));
+        assert!(preview_due(Some((3, shown)), 3, shown + PREVIEW_INTERVAL));
+        assert!(preview_due(Some((3, shown)), 4, shown + PREVIEW_INTERVAL / 2));
+        assert!(preview_due(None, 1, shown));
+    }
+
     struct Folder(PathBuf);
 
     impl Drop for Folder {
@@ -671,13 +740,26 @@ mod tests {
         }
     }
 
-    fn recorded_call(folder: &Folder) -> RecordedCall {
+    fn shared(folder: &Folder, conversation: Conversation, sink: Sink) -> Shared {
         let config = Config {
             my_name: "Me".into(),
             meetings_dir: folder.0.clone(),
             voices_file: folder.0.join("voices.json"),
             ..Config::default()
         };
+        let started = Local::now();
+        Shared {
+            paths: CallPaths::new(&config.meetings_dir, started),
+            config,
+            started,
+            t0: Instant::now(),
+            conversation: Mutex::new(conversation),
+            voices_readable: true,
+            sink,
+        }
+    }
+
+    fn recorded_call(folder: &Folder) -> RecordedCall {
         let mut conversation = Conversation::new("Me", "Other side", Voices::default());
         let line = Line {
             id: "system-1".into(),
@@ -688,16 +770,7 @@ mod tests {
             speech_s: 9.0,
         };
         conversation.add(line, Some(vec![1.0, 0.0]));
-        let started = Local::now();
-        let shared = Shared {
-            paths: CallPaths::new(&config.meetings_dir, started),
-            config,
-            started,
-            t0: Instant::now(),
-            conversation: Mutex::new(conversation),
-            voices_readable: true,
-            sink: Arc::new(|_| {}),
-        };
+        let shared = shared(folder, conversation, Arc::new(|_| {}));
         let mut call = RecordedCall { shared: Arc::new(shared), duration_s: 10.0, recorded: Vec::new(), saved_text: None };
         call.save().unwrap();
         call
@@ -705,6 +778,99 @@ mod tests {
 
     fn folder(tag: &str) -> Folder {
         Folder(std::env::temp_dir().join(format!("transcriber-session-{tag}-{}", std::process::id())))
+    }
+
+    fn drafts_shown_to(events: Arc<Mutex<Vec<Event>>>) -> Shared {
+        let conversation = Conversation::new("Me", "Other side", Voices::default());
+        shared(&folder("drafts"), conversation, Arc::new(move |event| events.lock().unwrap().push(event)))
+    }
+
+    fn draft_job() -> Job {
+        Job { track: Track::System, id: 1, start_s: 1.0, speech_s: 2.0, samples: vec![0.0; 32_000], partial: true, asked: Instant::now() }
+    }
+
+    #[test]
+    fn a_draft_stopped_for_a_final_shows_nothing_and_leaves_the_settled_words_as_they_were() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let shared = drafts_shown_to(events.clone());
+        let mut agreement = Agreement::default();
+        for text in ["Bom dia Ana", "Bom dia Ana Lima"] {
+            shared.show_draft(&mut agreement, &draft_job(), Ok(Outcome::Said(text.into())));
+        }
+        let (settled, shown) = (format!("{agreement:?}"), events.lock().unwrap().len());
+        assert_eq!(shared.show_draft(&mut agreement, &draft_job(), Ok(Outcome::StoppedForAFinal)), Outcome::StoppedForAFinal);
+        assert_eq!(format!("{agreement:?}"), settled);
+        assert_eq!(events.lock().unwrap().len(), shown);
+    }
+
+    fn draft_of(id: u64, start_s: f32) -> Job {
+        Job { id, start_s, ..draft_job() }
+    }
+
+    #[test]
+    fn a_draft_becomes_stoppable_only_once_its_line_shows_text() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        assert!(stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn a_new_lines_first_draft_is_again_not_stopped() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        assert!(!stoppable(&draft_of(2, 4.0), &agreement));
+        assert!(!stoppable(&draft_of(1, 2.0), &agreement));
+    }
+
+    #[test]
+    fn a_first_draft_that_came_back_empty_leaves_the_next_one_unstoppable_too() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(String::new())));
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(String::new())));
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn an_empty_draft_that_clears_its_line_makes_the_next_draft_unstoppable_again() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(String::new())));
+        assert!(!stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn an_empty_draft_after_settled_words_leaves_them_on_screen_and_the_next_draft_stoppable() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        for text in ["Bom dia Ana", "Bom dia Ana Lima", ""] {
+            shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said(text.into())));
+        }
+        assert!(stoppable(&draft_of(1, 1.0), &agreement));
+    }
+
+    #[test]
+    fn a_final_is_never_stopped() {
+        let shared = drafts_shown_to(Arc::new(Mutex::new(Vec::new())));
+        let mut agreement = Agreement::default();
+        shared.show_draft(&mut agreement, &draft_of(1, 1.0), Ok(Outcome::Said("Bom dia".into())));
+        assert!(!stoppable(&Job { partial: false, ..draft_of(1, 1.0) }, &agreement));
+    }
+
+    #[test]
+    fn a_stopped_draft_never_reaches_the_person_as_an_error_but_a_failed_one_does() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let shared = drafts_shown_to(events.clone());
+        let notices = || events.lock().unwrap().iter().filter(|event| matches!(event, Event::Notice { .. })).count();
+        shared.show_draft(&mut Agreement::default(), &draft_job(), Ok(Outcome::StoppedForAFinal));
+        assert_eq!(notices(), 0);
+        shared.show_draft(&mut Agreement::default(), &draft_job(), Err("One sentence was skipped.".into()));
+        assert_eq!(notices(), 1);
     }
 
     #[test]

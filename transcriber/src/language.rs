@@ -1,12 +1,13 @@
+use crate::Track;
+
 const STAYS_THE_SAME: f32 = 0.9;
 const USUAL_LANGUAGE: f32 = 0.9;
 const DOUBT: f32 = 0.03;
 const ENOUGH_TO_JUDGE_S: f32 = 1.5;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CallLanguage {
     belief: Vec<f32>,
-    heard_anything: bool,
 }
 
 impl CallLanguage {
@@ -16,18 +17,23 @@ impl CallLanguage {
         if let Some(usual) = belief.first_mut() {
             *usual = USUAL_LANGUAGE;
         }
-        Self { belief, heard_anything: false }
+        Self { belief }
     }
 
-    pub fn heard_anything(&self) -> bool {
-        self.heard_anything
+    pub fn choose(&mut self, sounds_like: &[f32], speech_s: f32, preview: bool) -> usize {
+        let after = self.after(sounds_like, speech_s);
+        let chosen = after.likeliest();
+        if !preview {
+            *self = after;
+        }
+        chosen
     }
 
-    pub fn likeliest(&self) -> usize {
+    fn likeliest(&self) -> usize {
         (0..self.belief.len()).max_by(|a, b| self.belief[*a].total_cmp(&self.belief[*b])).unwrap_or(0)
     }
 
-    pub fn after(&self, sounds_like: &[f32], speech_s: f32) -> Self {
+    fn after(&self, sounds_like: &[f32], speech_s: f32) -> Self {
         let others = self.belief.len().saturating_sub(1).max(1) as f32;
         let weight = (speech_s / ENOUGH_TO_JUDGE_S).min(1.0);
         let mut belief: Vec<f32> = self
@@ -41,7 +47,24 @@ impl CallLanguage {
             .collect();
         let total: f32 = belief.iter().sum::<f32>().max(f32::EPSILON);
         belief.iter_mut().for_each(|b| *b /= total);
-        Self { belief, heard_anything: true }
+        Self { belief }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct TrackLanguages {
+    judged: [Option<usize>; 2],
+}
+
+impl TrackLanguages {
+    pub fn judged(&self, track: Track) -> Option<usize> {
+        self.judged[track.index()]
+    }
+
+    pub fn heard(&mut self, track: Track, language: usize, speech_s: f32) {
+        if speech_s >= ENOUGH_TO_JUDGE_S {
+            self.judged[track.index()] = Some(language);
+        }
     }
 }
 
@@ -88,6 +111,36 @@ mod tests {
     #[test]
     fn an_english_call_is_english_from_the_first_clear_sentence() {
         assert_eq!(languages(&[(2.0, 0.01, 0.95), (0.8, 0.2, 0.2)]), [EN, EN]);
+    }
+
+    #[test]
+    fn a_portuguese_preview_in_a_call_believed_english_is_portuguese_and_leaves_the_belief_alone() {
+        let mut call = CallLanguage::new(2).after(&[0.05, 0.9], 1.0).after(&[0.1, 0.8], 0.8);
+        assert_eq!(call.likeliest(), EN);
+        let before = format!("{call:?}");
+        assert_eq!(call.choose(&[0.9, 0.05], 2.0, true), PT);
+        assert_eq!(format!("{call:?}"), before);
+        assert_eq!(call.choose(&[0.9, 0.05], 2.0, false), PT);
+        assert_eq!(call.likeliest(), PT);
+    }
+
+    #[test]
+    fn a_tracks_language_is_the_one_its_latest_piece_long_enough_to_judge_was_in() {
+        let mut tracks = TrackLanguages::default();
+        tracks.heard(Track::Mic, EN, 1.1);
+        assert_eq!(tracks.judged(Track::Mic), None);
+        tracks.heard(Track::Mic, PT, 2.0);
+        tracks.heard(Track::Mic, EN, 0.9);
+        assert_eq!(tracks.judged(Track::Mic), Some(PT));
+        assert_eq!(tracks.judged(Track::System), None);
+    }
+
+    #[test]
+    fn a_speaker_who_switches_language_gets_previews_in_it_from_their_next_long_sentence() {
+        let mut tracks = TrackLanguages::default();
+        tracks.heard(Track::System, PT, 4.0);
+        tracks.heard(Track::System, EN, 3.0);
+        assert_eq!(tracks.judged(Track::System), Some(EN));
     }
 
     #[test]
