@@ -41,6 +41,10 @@ impl CallLanguage {
         chosen
     }
 
+    pub fn current(&self) -> usize {
+        likeliest(&self.belief)
+    }
+
     fn after(&self, sounds_like: &[f32], speech_s: f32) -> Self {
         let others = self.belief.len().saturating_sub(1).max(1) as f32;
         let weight = (speech_s / ENOUGH_TO_JUDGE_S).min(1.0);
