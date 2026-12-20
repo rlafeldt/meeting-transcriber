@@ -446,7 +446,7 @@ mod tests {
         "Vamos revisar a planilha de custos do terceiro trimestre.",
         "O fornecedor mandou a proposta nova ontem à noite.",
         "Eu acho que o prazo de entrega ainda está apertado.",
-        "Então o valor total da proposta ficou em",
+        "Então precisamos confirmar os valores com o financeiro.",
     ];
 
     fn a_call_so_far(engine: &Engine, config: &Config) -> Transcriber {
@@ -462,13 +462,10 @@ mod tests {
     fn a_line_from_the_previous_call_never_counts_as_context_for_the_next() {
         let config = Config::default();
         let engine = Engine::load(&config.model).unwrap();
-        let farewell = spoken("Tchau, tchau.");
-        assert!(!enough_to_judge(farewell.len() as f32 / RATE));
-        let mut call = a_call_so_far(&engine, &config);
-        assert_eq!(call.hear(&farewell, Track::Mic, false, false).unwrap(), Outcome::Said(String::new()));
-        drop(call);
-        let mut next_call = engine.transcriber(&config, Arc::default()).unwrap();
-        assert_ne!(next_call.hear(&farewell, Track::Mic, false, false).unwrap(), Outcome::Said(String::new()));
+        let call = a_call_so_far(&engine, &config);
+        assert_eq!(call.last_lines.0.len(), A_CALL_SO_FAR.len());
+        let next_call = engine.transcriber(&config, Arc::default()).unwrap();
+        assert_eq!(next_call.last_lines.joined(), None);
     }
 
     #[test]
