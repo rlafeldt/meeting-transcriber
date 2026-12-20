@@ -5,7 +5,9 @@ Speech recognition runs locally (Whisper large-v3 on the GPU). Written in Rust, 
 
 - A global shortcut opens the window and starts recording.
 - The microphone and the Mac's sound output are recorded as separate tracks, so you and the other side are never mixed
-  up. Use headphones: on speakers, the microphone also hears the other side.
+  up. On speakers the microphone also hears the other side: once the app notices this, it leaves the call's sound out of
+  your text, after a few seconds of the other person talking. What you say over them is then mostly lost, short replies
+  above all; use headphones to keep it. The recording keeps everything.
 - People on the other side are told apart by voice. Click a name in the transcript to change it; the name applies to
   everything that person said and is recognised on later calls. Your own voice is learned from your calls.
 - The language is followed through the call among the ones you list (Portuguese and English by default). Once a sentence

@@ -4,6 +4,7 @@ pub mod capture;
 pub mod config;
 pub mod conversation;
 pub mod language;
+pub mod loudspeakers;
 pub mod mcp;
 pub mod meeting;
 pub mod resample;
@@ -19,6 +20,10 @@ pub mod windows;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const RATE: f32 = SAMPLE_RATE as f32;
+
+pub fn rms(x: &[f32]) -> f32 {
+    (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
