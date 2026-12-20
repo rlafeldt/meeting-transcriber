@@ -33,7 +33,8 @@ impl Levels {
             self.counted += 1;
             self.before = x;
             if self.counted == FRAME_SAMPLES {
-                self.frames.push((self.squares / FRAME_SAMPLES as f32).sqrt());
+                let level = (self.squares / FRAME_SAMPLES as f32).sqrt();
+                self.frames.push(if level.is_finite() { level } else { 0.0 });
                 (self.squares, self.counted) = (0.0, 0);
             }
         }
@@ -332,5 +333,21 @@ pub(crate) mod tests {
         assert_eq!(heard[unknown..], mic[samples(29.0) + unknown..]);
         let known: Vec<f32> = std::iter::repeat_n(0.0, samples(29.0)).chain(heard[..samples(1.0)].iter().copied()).collect();
         assert!(left_out(&known, &echo, 29.0, 30.0) > 0.8);
+    }
+
+    #[test]
+    fn one_broken_sample_from_the_call_does_not_silence_my_words_after_it() {
+        let (mut call, me) = turns(60.0, 3, [0.05, 0.005]);
+        let echo = played_back(&call, 17.0, 0.3);
+        call[samples(30.0)] = f32::INFINITY;
+        let mic = plus(&plus(&echo, &me), &room(call.len(), 4));
+        let mut rule = Loudspeakers::default();
+        rule.hear(Track::System, &call);
+        rule.hear(Track::Mic, &mic);
+        let mut pending = mic[samples(29.0)..].to_vec();
+        rule.leave_out(&mut pending, samples(29.0) as u64);
+        let heard: Vec<f32> = std::iter::repeat_n(0.0, samples(29.0)).chain(pending).collect();
+        assert!(left_out(&heard, &echo, 31.0, 60.0) > 0.8);
+        assert!(left_out(&heard, &me, 31.0, 60.0) < 0.05);
     }
 }
