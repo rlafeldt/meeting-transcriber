@@ -25,6 +25,10 @@ impl CallLanguage {
         Self { belief, settled: false }
     }
 
+    pub fn expected(&self, tracks_own: Option<usize>) -> usize {
+        tracks_own.unwrap_or_else(|| likeliest(&self.belief))
+    }
+
     pub fn choose(&mut self, sounds_like: &[f32], speech_s: f32, preview: bool, tracks_own: Option<usize>) -> usize {
         if self.settled && !preview && !enough_to_judge(speech_s) {
             let settled_on = likeliest(&self.belief);
@@ -131,6 +135,16 @@ mod tests {
         assert_eq!(format!("{call:?}"), before);
         assert_eq!(call.choose(&[0.9, 0.05], 2.0, false, None), PT);
         assert_eq!(likeliest(&call.belief), PT);
+    }
+
+    #[test]
+    fn the_language_a_final_is_first_decoded_in_is_its_sides_own_or_else_the_calls() {
+        let mut call = CallLanguage::new(2);
+        assert_eq!(call.expected(None), PT);
+        assert_eq!(call.expected(Some(EN)), EN);
+        call.choose(&[0.01, 0.97], 4.0, false, None);
+        assert_eq!(call.expected(None), EN);
+        assert_eq!(call.expected(Some(PT)), PT);
     }
 
     #[test]
