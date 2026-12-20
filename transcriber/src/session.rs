@@ -342,22 +342,30 @@ impl RecordedCall {
             return Err("The transcript file was changed or moved, so the name was not saved there. Edit the file directly.".into());
         }
         let shared = self.shared.clone();
-        let changes = shared.conversation.lock().unwrap().rename(line_id, to);
-        self.save()?;
-        shared.announce(changes, &shared.conversation.lock().unwrap());
+        let mut conversation = shared.conversation.lock().unwrap();
+        let mut renamed = conversation.clone();
+        let changes = renamed.rename(line_id, to);
+        self.write(&renamed).map_err(|e| format!("The name was not saved: {e}"))?;
+        *conversation = renamed;
+        shared.announce(changes, &conversation);
         Ok(())
     }
 
     fn save(&mut self) -> Result<(), String> {
-        let conversation = self.shared.conversation.lock().unwrap();
+        let shared = self.shared.clone();
+        let conversation = shared.conversation.lock().unwrap();
+        self.write(&conversation)
+    }
+
+    fn write(&mut self, conversation: &Conversation) -> Result<(), String> {
         if conversation.is_empty() {
             return Ok(());
         }
         let path = &self.shared.paths.transcript;
-        let text = self.shared.text(Status::Complete, self.duration_s, &self.recorded, &conversation);
+        let text = self.shared.text(Status::Complete, self.duration_s, &self.recorded, conversation);
         store::write_atomic(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
         self.saved_text = Some(text);
-        self.shared.remember_voices(&conversation);
+        self.shared.remember_voices(conversation);
         Ok(())
     }
 }
@@ -970,6 +978,24 @@ mod tests {
         assert!(saved(&call).contains("] Ana: Bom dia."));
         assert!(!saved(&call).contains(meeting_router::NAMES_PENDING));
         assert_eq!(Voices::load(&folder.0.join("voices.json")).unwrap().names(), ["Ana"]);
+    }
+
+    #[test]
+    fn a_rename_that_cannot_be_saved_leaves_the_old_name_in_the_copy_the_file_and_the_voices_until_it_can() {
+        let folder = folder("rename-not-saved");
+        let mut call = recorded_call(&folder);
+        let saved = |call: &RecordedCall| std::fs::read_to_string(&call.shared.paths.transcript).unwrap();
+        let (copied_before, saved_before) = (call.plain_text(), saved(&call));
+        let only_readable = |mode| std::fs::set_permissions(&folder.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        only_readable(0o500);
+        assert!(call.rename("system-1", "Ana").unwrap_err().starts_with("The name was not saved: "));
+        assert_eq!(saved(&call), saved_before);
+        assert_eq!(call.plain_text(), copied_before);
+        assert_eq!(call.summary().unnamed, ["Other side"]);
+        assert!(Voices::load(&folder.0.join("voices.json")).unwrap().names().is_empty());
+        only_readable(0o700);
+        call.rename("system-1", "Ana").unwrap();
+        assert!(saved(&call).contains("] Ana: Bom dia.") && call.plain_text().unwrap().contains("] Ana: Bom dia."));
     }
 
     #[test]
