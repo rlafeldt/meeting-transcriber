@@ -342,26 +342,30 @@ impl RecordedCall {
             return Err("The transcript file was changed or moved, so the name was not saved there. Edit the file directly.".into());
         }
         let shared = self.shared.clone();
-        let before = shared.conversation.lock().unwrap().clone();
-        let changes = shared.conversation.lock().unwrap().rename(line_id, to);
-        if let Err(e) = self.save() {
-            *shared.conversation.lock().unwrap() = before;
-            return Err(format!("The name was not saved: {e}"));
-        }
-        shared.announce(changes, &shared.conversation.lock().unwrap());
+        let mut conversation = shared.conversation.lock().unwrap();
+        let mut renamed = conversation.clone();
+        let changes = renamed.rename(line_id, to);
+        self.write(&renamed).map_err(|e| format!("The name was not saved: {e}"))?;
+        *conversation = renamed;
+        shared.announce(changes, &conversation);
         Ok(())
     }
 
     fn save(&mut self) -> Result<(), String> {
-        let conversation = self.shared.conversation.lock().unwrap();
+        let shared = self.shared.clone();
+        let conversation = shared.conversation.lock().unwrap();
+        self.write(&conversation)
+    }
+
+    fn write(&mut self, conversation: &Conversation) -> Result<(), String> {
         if conversation.is_empty() {
             return Ok(());
         }
         let path = &self.shared.paths.transcript;
-        let text = self.shared.text(Status::Complete, self.duration_s, &self.recorded, &conversation);
+        let text = self.shared.text(Status::Complete, self.duration_s, &self.recorded, conversation);
         store::write_atomic(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
         self.saved_text = Some(text);
-        self.shared.remember_voices(&conversation);
+        self.shared.remember_voices(conversation);
         Ok(())
     }
 }
