@@ -346,7 +346,7 @@ impl RecordedCall {
         let changes = shared.conversation.lock().unwrap().rename(line_id, to);
         if let Err(e) = self.save() {
             *shared.conversation.lock().unwrap() = before;
-            return Err(e);
+            return Err(format!("The name was not saved: {e}"));
         }
         shared.announce(changes, &shared.conversation.lock().unwrap());
         Ok(())
@@ -984,7 +984,7 @@ mod tests {
         let (copied_before, saved_before) = (call.plain_text(), saved(&call));
         let in_the_way = call.shared.paths.transcript.with_extension("tmp");
         std::fs::create_dir(&in_the_way).unwrap();
-        assert!(call.rename("system-1", "Ana").is_err());
+        assert!(call.rename("system-1", "Ana").unwrap_err().starts_with("The name was not saved: "));
         assert_eq!(saved(&call), saved_before);
         assert_eq!(call.plain_text(), copied_before);
         assert_eq!(call.summary().unnamed, ["Other side"]);
