@@ -14,6 +14,7 @@ pub struct Relabel {
     pub speaker: String,
 }
 
+#[derive(Clone)]
 struct Entry {
     line: Line,
     print: Option<Vec<f32>>,
@@ -29,6 +30,7 @@ struct Person {
     is_me: bool,
 }
 
+#[derive(Clone)]
 pub struct Conversation {
     my_name: String,
     other_name: String,

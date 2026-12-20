@@ -342,8 +342,12 @@ impl RecordedCall {
             return Err("The transcript file was changed or moved, so the name was not saved there. Edit the file directly.".into());
         }
         let shared = self.shared.clone();
+        let before = shared.conversation.lock().unwrap().clone();
         let changes = shared.conversation.lock().unwrap().rename(line_id, to);
-        self.save()?;
+        if let Err(e) = self.save() {
+            *shared.conversation.lock().unwrap() = before;
+            return Err(e);
+        }
         shared.announce(changes, &shared.conversation.lock().unwrap());
         Ok(())
     }
@@ -970,6 +974,24 @@ mod tests {
         assert!(saved(&call).contains("] Ana: Bom dia."));
         assert!(!saved(&call).contains(meeting_router::NAMES_PENDING));
         assert_eq!(Voices::load(&folder.0.join("voices.json")).unwrap().names(), ["Ana"]);
+    }
+
+    #[test]
+    fn a_rename_that_cannot_be_saved_leaves_the_old_name_in_the_copy_the_file_and_the_voices_until_it_can() {
+        let folder = folder("rename-not-saved");
+        let mut call = recorded_call(&folder);
+        let saved = |call: &RecordedCall| std::fs::read_to_string(&call.shared.paths.transcript).unwrap();
+        let (copied_before, saved_before) = (call.plain_text(), saved(&call));
+        let in_the_way = call.shared.paths.transcript.with_extension("tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(call.rename("system-1", "Ana").is_err());
+        assert_eq!(saved(&call), saved_before);
+        assert_eq!(call.plain_text(), copied_before);
+        assert_eq!(call.summary().unnamed, ["Other side"]);
+        assert!(Voices::load(&folder.0.join("voices.json")).unwrap().names().is_empty());
+        std::fs::remove_dir(&in_the_way).unwrap();
+        call.rename("system-1", "Ana").unwrap();
+        assert!(saved(&call).contains("] Ana: Bom dia.") && call.plain_text().unwrap().contains("] Ana: Bom dia."));
     }
 
     #[test]
