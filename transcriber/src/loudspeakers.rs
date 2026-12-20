@@ -20,22 +20,19 @@ const PRE_EMPHASIS: f32 = 0.97;
 #[derive(Default)]
 struct Levels {
     frames: Vec<f32>,
-    squares: f32,
-    counted: usize,
+    unfinished: Vec<f32>,
     before: f32,
 }
 
 impl Levels {
     fn hear(&mut self, samples: &[f32]) {
         for &x in samples {
-            let v = x - PRE_EMPHASIS * self.before;
-            self.squares += v * v;
-            self.counted += 1;
+            self.unfinished.push(x - PRE_EMPHASIS * self.before);
             self.before = x;
-            if self.counted == FRAME_SAMPLES {
-                let level = (self.squares / FRAME_SAMPLES as f32).sqrt();
+            if self.unfinished.len() == FRAME_SAMPLES {
+                let level = rms(&self.unfinished);
                 self.frames.push(if level.is_finite() { level } else { 0.0 });
-                (self.squares, self.counted) = (0.0, 0);
+                self.unfinished.clear();
             }
         }
     }
