@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 
-use crate::Track;
+use crate::{Track, rms};
 
-const FRAME: usize = 160;
-const WINDOW: usize = 200;
-const STEP: usize = 50;
-const MIC_EARLIEST: i32 = -5;
-const MIC_LATEST: i32 = 50;
+const FRAME_SAMPLES: usize = 160;
+const WINDOW_FRAMES: usize = 200;
+const STEP_FRAMES: usize = 50;
+const MIC_EARLIEST_FRAMES: i32 = -5;
+const MIC_LATEST_FRAMES: i32 = 50;
 const ALIKE: f32 = 0.8;
 const REMEMBERED: usize = 30;
 const SHARE_ALIKE_TO_BE_ON: f32 = 0.34;
@@ -32,15 +32,15 @@ impl Levels {
             self.squares += v * v;
             self.counted += 1;
             self.before = x;
-            if self.counted == FRAME {
-                self.frames.push((self.squares / FRAME as f32).sqrt());
+            if self.counted == FRAME_SAMPLES {
+                self.frames.push((self.squares / FRAME_SAMPLES as f32).sqrt());
                 (self.squares, self.counted) = (0.0, 0);
             }
         }
     }
 }
 
-struct Heard {
+struct Measured {
     alike: f32,
     echo: Echo,
 }
@@ -53,7 +53,7 @@ struct Echo {
 #[derive(Default)]
 pub struct Loudspeakers {
     levels: [Levels; 2],
-    heard: VecDeque<Heard>,
+    measured: VecDeque<Measured>,
     next: usize,
 }
 
@@ -63,7 +63,7 @@ impl Loudspeakers {
     }
 
     pub fn restarted(&mut self) {
-        self.heard.clear();
+        self.measured.clear();
         self.next = self.levels.iter().map(|l| l.frames.len()).max().unwrap_or(0);
     }
 
@@ -71,59 +71,59 @@ impl Loudspeakers {
         self.learn();
         let Some(echo) = self.echo() else { return };
         let first = first_sample as usize;
-        let from = first / FRAME;
+        let from = first / FRAME_SAMPLES;
         let mic_levels = &self.levels[Track::Mic.index()].frames;
         let call = &self.levels[Track::System.index()].frames;
-        let to = ((first + mic.len()) / FRAME)
+        let to = ((first + mic.len()) / FRAME_SAMPLES)
             .min(mic_levels.len())
             .min((call.len() as i64 + echo.mic_later_by as i64).max(0) as usize);
-        let margin = db(MARGIN_DB);
+        let margin = amplitude(MARGIN_DB);
         let mut tail = 0f32;
         for (i, mic_level) in mic_levels.iter().enumerate().take(to).skip(from.saturating_sub(TAIL_WARM_UP_FRAMES)) {
             let c = i.checked_add_signed(-(echo.mic_later_by as isize)).map_or(0.0, |j| call[j]);
             tail = c.max(tail * CALL_TAIL_PER_FRAME);
             if i >= from && tail > 0.0 && *mic_level <= tail * echo.mic_per_call * margin {
-                let a = (i * FRAME).max(first) - first;
-                let b = ((i + 1) * FRAME).min(first + mic.len()) - first;
+                let a = (i * FRAME_SAMPLES).max(first) - first;
+                let b = ((i + 1) * FRAME_SAMPLES).min(first + mic.len()) - first;
                 mic[a..b].fill(0.0);
             }
         }
     }
 
     fn learn(&mut self) {
-        let loud = db(LOUD_DB);
+        let loud = amplitude(LOUD_DB);
         let mic = &self.levels[Track::Mic.index()].frames;
         let call = &self.levels[Track::System.index()].frames;
-        while self.next + WINDOW + MIC_LATEST as usize <= mic.len() && self.next + WINDOW <= call.len() {
+        while self.next + WINDOW_FRAMES + MIC_LATEST_FRAMES as usize <= mic.len() && self.next + WINDOW_FRAMES <= call.len() {
             let a = self.next;
-            self.next += STEP;
-            let c = &call[a..a + WINDOW];
-            if a < MIC_EARLIEST.unsigned_abs() as usize || rms(c) < loud {
+            self.next += STEP_FRAMES;
+            let c = &call[a..a + WINDOW_FRAMES];
+            if a < MIC_EARLIEST_FRAMES.unsigned_abs() as usize || rms(c) < loud {
                 continue;
             }
-            let (alike, mic_later_by) = (MIC_EARLIEST..=MIC_LATEST)
-                .map(|lag| (correlation(&mic[shifted(a, lag)..][..WINDOW], c), lag))
+            let (alike, mic_later_by) = (MIC_EARLIEST_FRAMES..=MIC_LATEST_FRAMES)
+                .map(|lag| (correlation(&mic[shifted(a, lag)..][..WINDOW_FRAMES], c), lag))
                 .max_by(|x, y| x.0.total_cmp(&y.0))
                 .expect("a range of delays");
             let m = shifted(a, mic_later_by);
-            let ratios: Vec<f32> = (0..WINDOW).filter(|i| c[*i] > loud).map(|i| mic[m + i] / c[i]).collect();
+            let ratios: Vec<f32> = (0..WINDOW_FRAMES).filter(|i| c[*i] > loud).map(|i| mic[m + i] / c[i]).collect();
             if ratios.len() >= FEWEST_LOUD_FRAMES {
-                self.heard.push_back(Heard { alike, echo: Echo { mic_later_by, mic_per_call: median(ratios) } });
-                if self.heard.len() > REMEMBERED {
-                    self.heard.pop_front();
+                self.measured.push_back(Measured { alike, echo: Echo { mic_later_by, mic_per_call: median(ratios) } });
+                if self.measured.len() > REMEMBERED {
+                    self.measured.pop_front();
                 }
             }
         }
     }
 
     fn echo(&self) -> Option<Echo> {
-        let alike: Vec<&Heard> = self.heard.iter().filter(|w| w.alike >= ALIKE).collect();
-        if alike.is_empty() || (alike.len() as f32) < SHARE_ALIKE_TO_BE_ON * self.heard.len() as f32 {
+        let alike: Vec<&Measured> = self.measured.iter().filter(|m| m.alike >= ALIKE).collect();
+        if alike.is_empty() || (alike.len() as f32) < SHARE_ALIKE_TO_BE_ON * self.measured.len() as f32 {
             return None;
         }
         Some(Echo {
-            mic_later_by: median(alike.iter().map(|w| w.echo.mic_later_by as f32).collect()) as i32,
-            mic_per_call: median(alike.iter().map(|w| w.echo.mic_per_call).collect()),
+            mic_later_by: median(alike.iter().map(|m| m.echo.mic_later_by as f32).collect()) as i32,
+            mic_per_call: median(alike.iter().map(|m| m.echo.mic_per_call).collect()),
         })
     }
 }
@@ -132,12 +132,8 @@ fn shifted(frame: usize, by: i32) -> usize {
     (frame as i64 + by as i64) as usize
 }
 
-fn db(value: f32) -> f32 {
-    10f32.powf(value / 20.0)
-}
-
-pub(crate) fn rms(x: &[f32]) -> f32 {
-    (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+fn amplitude(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
 }
 
 fn correlation(a: &[f32], b: &[f32]) -> f32 {
@@ -160,9 +156,9 @@ fn median(mut v: Vec<f32>) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::RATE;
+    use crate::{RATE, SAMPLE_RATE};
 
-    pub(crate) const ANALYSIS_STEP: usize = 6400;
+    pub(crate) const ANALYSIS_STEP: usize = (crate::session::ANALYSIS_INTERVAL.as_millis() as usize) * SAMPLE_RATE as usize / 1000;
 
     struct Dice(u64);
 
