@@ -4,6 +4,7 @@ pub mod capture;
 pub mod config;
 pub mod conversation;
 pub mod language;
+pub mod loudspeakers;
 pub mod mcp;
 pub mod meeting;
 pub mod resample;

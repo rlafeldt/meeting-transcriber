@@ -15,6 +15,7 @@ use crate::asr::{Job, JobQueue, LazyEngine, Outcome, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
 use crate::conversation::{Conversation, Relabel};
+use crate::loudspeakers::Loudspeakers;
 use crate::meeting::{Meetings, Roster};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
@@ -62,6 +63,7 @@ struct Shared {
     started: DateTime<Local>,
     t0: Instant,
     conversation: Mutex<Conversation>,
+    loudspeakers: Mutex<Loudspeakers>,
     voices_readable: bool,
     sink: Sink,
 }
@@ -214,6 +216,7 @@ impl Session {
             started,
             t0: Instant::now(),
             conversation: Mutex::new(conversation),
+            loudspeakers: Mutex::default(),
             voices_readable,
             sink,
         });
@@ -551,6 +554,7 @@ impl TrackWorker {
                 Ok(Captured::Audio { samples, rate, at }) => self.take(&samples, rate, at),
                 Ok(Captured::Restarted) => {
                     self.finish_pending();
+                    self.shared.loudspeakers.lock().unwrap().restarted();
                     self.resampler = None;
                     self.realign = true;
                 }
@@ -631,6 +635,7 @@ impl TrackWorker {
 
     fn write(&mut self, samples: &[f32]) {
         self.written += samples.len() as u64;
+        self.shared.loudspeakers.lock().unwrap().hear(self.track, samples);
         let Some(wav) = self.wav.as_mut() else { return };
         let mut result = samples
             .iter()
@@ -651,18 +656,19 @@ impl TrackWorker {
         }
         self.last_analysis = Instant::now();
         let buffered = self.pending.len() as f32 / RATE;
-        let speech = self.detect();
+        let heard = self.heard();
+        let speech = self.detect(&heard);
         let tuning = Tuning::default();
         let decision = decide(&speech, buffered, &tuning);
         let draft_held = decision.ongoing_from.is_none()
             && decide(&speech, buffered, &Tuning { open_segment_gap: f32::INFINITY, ..tuning }).ongoing_from.is_some();
-        self.submit_finished(&decision.finalize);
+        self.submit_finished(&heard, &decision.finalize);
         let due = preview_due(self.last_preview, self.next_id, Instant::now());
         if let Some(from) = decision.ongoing_from
             && due
         {
             self.last_preview = Some((self.next_id, Instant::now()));
-            self.submit(from, buffered, true);
+            self.submit(&heard, from, buffered, true);
         } else if draft_held && preview_due([self.last_preview, self.last_held].into_iter().flatten().max_by_key(|(_, at)| *at), self.next_id, Instant::now()) {
             self.last_held = Some((self.next_id, Instant::now()));
             (self.shared.sink)(Event::DraftHeld { id: format!("{}-{}", self.track.file_tag(), self.next_id), track: self.track });
@@ -672,40 +678,49 @@ impl TrackWorker {
     }
 
     fn finish_pending(&mut self) {
-        let speech = self.detect();
-        self.submit_finished(&decide(&speech, self.pending.len() as f32 / RATE, &Tuning::nothing_more_will_come()).finalize);
+        let heard = self.heard();
+        let speech = self.detect(&heard);
+        self.submit_finished(&heard, &decide(&speech, heard.len() as f32 / RATE, &Tuning::nothing_more_will_come()).finalize);
         self.drop_front(self.pending.len());
         self.analysed = 0;
     }
 
-    fn detect(&mut self) -> Vec<Speech> {
+    fn heard(&self) -> Vec<f32> {
+        let mut heard = self.pending.clone();
+        if self.track == Track::Mic {
+            self.shared.loudspeakers.lock().unwrap().leave_out(&mut heard, self.pending_start);
+        }
+        heard
+    }
+
+    fn detect(&mut self, heard: &[f32]) -> Vec<Speech> {
         let Some(vad) = self.vad.as_mut() else { return Vec::new() };
-        if self.pending.len() < SAMPLE_RATE as usize / 4 {
+        if heard.len() < SAMPLE_RATE as usize / 4 {
             return Vec::new();
         }
         let mut params = WhisperVadParams::new();
         params.set_min_silence_duration(400);
         params.set_max_speech_duration(12.0);
         params.set_speech_pad(100);
-        match vad.segments_from_samples(params, &self.pending) {
+        match vad.segments_from_samples(params, heard) {
             Ok(segments) => {
-                let buffered = self.pending.len() as f32 / RATE;
+                let buffered = heard.len() as f32 / RATE;
                 segments.map(|s| Speech { start: s.start / 100.0, end: (s.end / 100.0).min(buffered) }).collect()
             }
             Err(_) => Vec::new(),
         }
     }
 
-    fn submit_finished(&mut self, sentences: &[Speech]) {
+    fn submit_finished(&mut self, heard: &[f32], sentences: &[Speech]) {
         for sentence in sentences {
-            self.submit(sentence.start, sentence.end, false);
+            self.submit(heard, sentence.start, sentence.end, false);
             self.next_id += 1;
         }
     }
 
-    fn submit(&self, start: f32, end: f32, partial: bool) {
+    fn submit(&self, heard: &[f32], start: f32, end: f32, partial: bool) {
         let from = ((start - SENTENCE_PADDING).max(0.0) * RATE) as usize;
-        let to = (((end + SENTENCE_PADDING) * RATE) as usize).min(self.pending.len());
+        let to = (((end + SENTENCE_PADDING) * RATE) as usize).min(heard.len());
         if to <= from {
             return;
         }
@@ -714,7 +729,7 @@ impl TrackWorker {
             id: self.next_id,
             start_s: (self.pending_start + from as u64) as f32 / RATE,
             speech_s: end - start,
-            samples: self.pending[from..to].to_vec(),
+            samples: heard[from..to].to_vec(),
             partial,
             asked: Instant::now(),
         });
@@ -771,6 +786,7 @@ mod tests {
             started,
             t0: Instant::now(),
             conversation: Mutex::new(conversation),
+            loudspeakers: Mutex::default(),
             voices_readable: true,
             sink,
         }
@@ -958,6 +974,29 @@ mod tests {
         assert_eq!(notices(), 0);
         shared.show_draft(&mut Agreement::default(), &draft_job(), Err("One sentence was skipped.".into()));
         assert_eq!(notices(), 1);
+    }
+
+    #[test]
+    fn the_recording_keeps_the_sound_the_text_leaves_out() {
+        use crate::loudspeakers::tests::{played_back, talk};
+        let folder = folder("recording-keeps-echo");
+        store::private_dir(&folder.0).unwrap();
+        let shared = Arc::new(shared(&folder, Conversation::new("Me", "Other side", Voices::default()), Arc::new(|_| {})));
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let recording = folder.0.join("mic.wav");
+        let wav = hound::WavWriter::create(&recording, spec).unwrap();
+        let mut mic = TrackWorker::new(Track::Mic, shared.clone(), Arc::default(), wav, Arc::default());
+        let call = talk(30.0, 1, 0.05);
+        shared.loudspeakers.lock().unwrap().hear(Track::System, &call);
+        for chunk in played_back(&call, 17.0, 0.3).chunks(6400) {
+            mic.take(chunk, SAMPLE_RATE, shared.t0);
+        }
+        let heard = mic.heard();
+        mic.wav.take().unwrap().finalize().unwrap();
+        let recorded: Vec<i16> = hound::WavReader::open(&recording).unwrap().samples::<i16>().map(Result::unwrap).collect();
+        assert_eq!(recorded, mic.pending.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect::<Vec<_>>());
+        let left_out = (0..heard.len()).filter(|i| heard[*i] == 0.0 && recorded[*i] != 0).count();
+        assert!(left_out as f32 > 0.3 * heard.len() as f32);
     }
 
     #[test]
