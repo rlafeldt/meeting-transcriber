@@ -986,14 +986,14 @@ mod tests {
         let mut call = recorded_call(&folder);
         let saved = |call: &RecordedCall| std::fs::read_to_string(&call.shared.paths.transcript).unwrap();
         let (copied_before, saved_before) = (call.plain_text(), saved(&call));
-        let in_the_way = call.shared.paths.transcript.with_extension("tmp");
-        std::fs::create_dir(&in_the_way).unwrap();
+        let only_readable = |mode| std::fs::set_permissions(&folder.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        only_readable(0o500);
         assert!(call.rename("system-1", "Ana").unwrap_err().starts_with("The name was not saved: "));
         assert_eq!(saved(&call), saved_before);
         assert_eq!(call.plain_text(), copied_before);
         assert_eq!(call.summary().unnamed, ["Other side"]);
         assert!(Voices::load(&folder.0.join("voices.json")).unwrap().names().is_empty());
-        std::fs::remove_dir(&in_the_way).unwrap();
+        only_readable(0o700);
         call.rename("system-1", "Ana").unwrap();
         assert!(saved(&call).contains("] Ana: Bom dia.") && call.plain_text().unwrap().contains("] Ana: Bom dia."));
     }
