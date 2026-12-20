@@ -20,18 +20,21 @@ const PRE_EMPHASIS: f32 = 0.97;
 #[derive(Default)]
 struct Levels {
     frames: Vec<f32>,
-    unfinished: Vec<f32>,
+    squares: f32,
+    counted: usize,
     before: f32,
 }
 
 impl Levels {
     fn hear(&mut self, samples: &[f32]) {
         for &x in samples {
-            self.unfinished.push(x - PRE_EMPHASIS * self.before);
+            let v = x - PRE_EMPHASIS * self.before;
+            self.squares += v * v;
+            self.counted += 1;
             self.before = x;
-            if self.unfinished.len() == FRAME {
-                self.frames.push(rms(&self.unfinished));
-                self.unfinished.clear();
+            if self.counted == FRAME {
+                self.frames.push((self.squares / FRAME as f32).sqrt());
+                (self.squares, self.counted) = (0.0, 0);
             }
         }
     }
@@ -39,8 +42,7 @@ impl Levels {
 
 struct Heard {
     alike: f32,
-    mic_later_by: i32,
-    mic_per_call: f32,
+    echo: Echo,
 }
 
 struct Echo {
@@ -72,17 +74,13 @@ impl Loudspeakers {
         let from = first / FRAME;
         let mic_levels = &self.levels[Track::Mic.index()].frames;
         let call = &self.levels[Track::System.index()].frames;
-        let to = ((first + mic.len()) / FRAME).min(mic_levels.len());
+        let to = ((first + mic.len()) / FRAME)
+            .min(mic_levels.len())
+            .min((call.len() as i64 + echo.mic_later_by as i64).max(0) as usize);
         let margin = db(MARGIN_DB);
         let mut tail = 0f32;
         for (i, mic_level) in mic_levels.iter().enumerate().take(to).skip(from.saturating_sub(TAIL_WARM_UP_FRAMES)) {
-            let c = match usize::try_from(i as i64 - echo.mic_later_by as i64) {
-                Err(_) => 0.0,
-                Ok(j) => match call.get(j) {
-                    Some(c) => *c,
-                    None => break,
-                },
-            };
+            let c = i.checked_add_signed(-(echo.mic_later_by as isize)).map_or(0.0, |j| call[j]);
             tail = c.max(tail * CALL_TAIL_PER_FRAME);
             if i >= from && tail > 0.0 && *mic_level <= tail * echo.mic_per_call * margin {
                 let a = (i * FRAME).max(first) - first;
@@ -110,7 +108,7 @@ impl Loudspeakers {
             let m = shifted(a, mic_later_by);
             let ratios: Vec<f32> = (0..WINDOW).filter(|i| c[*i] > loud).map(|i| mic[m + i] / c[i]).collect();
             if ratios.len() >= FEWEST_LOUD_FRAMES {
-                self.heard.push_back(Heard { alike, mic_later_by, mic_per_call: median(ratios) });
+                self.heard.push_back(Heard { alike, echo: Echo { mic_later_by, mic_per_call: median(ratios) } });
                 if self.heard.len() > REMEMBERED {
                     self.heard.pop_front();
                 }
@@ -124,8 +122,8 @@ impl Loudspeakers {
             return None;
         }
         Some(Echo {
-            mic_later_by: median(alike.iter().map(|w| w.mic_later_by as f32).collect()) as i32,
-            mic_per_call: median(alike.iter().map(|w| w.mic_per_call).collect()),
+            mic_later_by: median(alike.iter().map(|w| w.echo.mic_later_by as f32).collect()) as i32,
+            mic_per_call: median(alike.iter().map(|w| w.echo.mic_per_call).collect()),
         })
     }
 }
@@ -138,7 +136,7 @@ fn db(value: f32) -> f32 {
     10f32.powf(value / 20.0)
 }
 
-fn rms(x: &[f32]) -> f32 {
+pub(crate) fn rms(x: &[f32]) -> f32 {
     (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
 }
 
@@ -164,7 +162,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::RATE;
 
-    const ANALYSIS_STEP: usize = 6400;
+    pub(crate) const ANALYSIS_STEP: usize = 6400;
 
     struct Dice(u64);
 
@@ -179,6 +177,10 @@ pub(crate) mod tests {
         fn between(&mut self, low: f32, high: f32) -> f32 {
             low + (high - low) * self.next()
         }
+
+        fn noise(&mut self, level: f32) -> f32 {
+            level * 3f32.sqrt() * (2.0 * self.next() - 1.0)
+        }
     }
 
     fn samples(seconds: f32) -> usize {
@@ -188,9 +190,9 @@ pub(crate) mod tests {
     fn say(dice: &mut Dice, seconds: f32, level: f32, out: &mut Vec<f32>) {
         let end = out.len() + samples(seconds);
         while out.len() < end {
-            let loudness = level * dice.between(0.2, 1.0) * 3f32.sqrt();
+            let loudness = level * dice.between(0.2, 1.0);
             for _ in 0..samples(dice.between(0.08, 0.25)) {
-                out.push(loudness * (2.0 * dice.next() - 1.0));
+                out.push(dice.noise(loudness));
             }
             out.resize(out.len() + samples(dice.between(0.02, 0.06)), 0.0);
         }
@@ -232,7 +234,7 @@ pub(crate) mod tests {
 
     fn room(length: usize, seed: u64) -> Vec<f32> {
         let mut dice = Dice(seed);
-        (0..length).map(|_| 0.0003 * 3f32.sqrt() * (2.0 * dice.next() - 1.0)).collect()
+        (0..length).map(|_| dice.noise(0.0003)).collect()
     }
 
     fn plus(a: &[f32], b: &[f32]) -> Vec<f32> {
@@ -332,7 +334,7 @@ pub(crate) mod tests {
         rule.leave_out(&mut heard, samples(29.0) as u64);
         let unknown = samples(1.02);
         assert_eq!(heard[unknown..], mic[samples(29.0) + unknown..]);
-        let known: Vec<f32> = (0..samples(29.0)).map(|_| 0.0).chain(heard[..samples(1.0)].iter().copied()).collect();
+        let known: Vec<f32> = std::iter::repeat_n(0.0, samples(29.0)).chain(heard[..samples(1.0)].iter().copied()).collect();
         assert!(left_out(&known, &echo, 29.0, 30.0) > 0.8);
     }
 }

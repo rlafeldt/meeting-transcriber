@@ -15,7 +15,7 @@ use crate::asr::{Job, JobQueue, LazyEngine, Outcome, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
 use crate::conversation::{Conversation, Relabel};
-use crate::loudspeakers::Loudspeakers;
+use crate::loudspeakers::{Loudspeakers, rms};
 use crate::meeting::{Meetings, Roster};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
@@ -636,7 +636,7 @@ impl TrackWorker {
         self.pending.extend_from_slice(&resampled);
         if self.last_level.elapsed() >= LEVEL_INTERVAL {
             self.last_level = Instant::now();
-            let level = (resampled.iter().map(|x| x * x).sum::<f32>() / resampled.len() as f32).sqrt();
+            let level = rms(&resampled);
             (self.shared.sink)(Event::Level { track: self.track, level });
         }
     }
@@ -663,8 +663,8 @@ impl TrackWorker {
             return;
         }
         self.last_analysis = Instant::now();
-        let buffered = self.pending.len() as f32 / RATE;
         let heard = self.heard();
+        let buffered = heard.len() as f32 / RATE;
         let speech = self.detect(&heard);
         let tuning = Tuning::default();
         let decision = decide(&speech, buffered, &tuning);
@@ -986,7 +986,7 @@ mod tests {
 
     #[test]
     fn the_recording_keeps_the_sound_the_text_leaves_out() {
-        use crate::loudspeakers::tests::{played_back, talk};
+        use crate::loudspeakers::tests::{ANALYSIS_STEP, played_back, talk};
         let folder = folder("recording-keeps-echo");
         store::private_dir(&folder.0).unwrap();
         let shared = Arc::new(shared(&folder, Conversation::new("Me", "Other side", Voices::default()), Arc::new(|_| {})));
@@ -996,7 +996,7 @@ mod tests {
         let mut mic = TrackWorker::new(Track::Mic, shared.clone(), Arc::default(), wav, Arc::default());
         let call = talk(30.0, 1, 0.05);
         shared.loudspeakers.lock().unwrap().hear(Track::System, &call);
-        for chunk in played_back(&call, 17.0, 0.3).chunks(6400) {
+        for chunk in played_back(&call, 17.0, 0.3).chunks(ANALYSIS_STEP) {
             mic.take(chunk, SAMPLE_RATE, shared.t0);
         }
         let heard = mic.heard();
