@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperSegment, WhisperState,
-    WhisperTokenId,
+    WhisperSysContext, WhisperSysState, WhisperTokenId,
 };
 
 use crate::language::{CallLanguage, TrackLanguages, enough_to_judge};
@@ -20,6 +20,7 @@ const MOST_CHARS_PER_SECOND: f32 = 30.0;
 const CHARS_FOR_A_BLIP: f32 = 20.0;
 const LEAST_SURE_WORD: f32 = 0.15;
 const NEVER_RETRY_BY_SAMPLING: f32 = 0.0;
+const WHISPER_NEVER_DROPS_FOR_SILENCE: f32 = 2.0;
 
 pub struct Engine {
     ctx: WhisperContext,
@@ -48,6 +49,9 @@ impl Engine {
         Ok(Transcriber {
             state,
             first_token_that_is_no_word: self.ctx.token_eot(),
+            start_token: self.ctx.token_sot(),
+            no_speech_token: self.ctx.token_nosp(),
+            language_tokens: (0..=whisper_rs::get_lang_max_id()).map(|id| self.ctx.token_lang(id)).collect(),
             final_waiting,
             languages: config.languages.clone(),
             call_language: CallLanguage::new(config.languages.len()),
@@ -85,9 +89,17 @@ unsafe extern "C" fn a_final_is_waiting(final_waiting: *mut c_void) -> bool {
     unsafe { (*final_waiting.cast::<AtomicBool>()).load(Ordering::Relaxed) }
 }
 
+unsafe extern "C" fn count_window(_: *mut WhisperSysContext, _: *mut WhisperSysState, windows: *mut c_void) -> bool {
+    unsafe { *windows.cast::<u32>() += 1 };
+    true
+}
+
 pub struct Transcriber {
     state: WhisperState,
     first_token_that_is_no_word: WhisperTokenId,
+    start_token: WhisperTokenId,
+    no_speech_token: WhisperTokenId,
+    language_tokens: Vec<WhisperTokenId>,
     final_waiting: Arc<AtomicBool>,
     languages: Vec<String>,
     call_language: CallLanguage,
@@ -105,28 +117,88 @@ impl Transcriber {
             samples
         };
         let speech_s = samples.len() as f32 / RATE;
+        if !preview && self.languages.len() > 1 {
+            return self.hear_final(audio, track, speech_s, stoppable);
+        }
+        self.hear_language_first(audio, track, speech_s, preview, stoppable)
+    }
+
+    fn hear_language_first(
+        &mut self,
+        audio: &[f32],
+        track: Track,
+        speech_s: f32,
+        preview: bool,
+        stoppable: bool,
+    ) -> Result<Outcome, String> {
         let tracks_own = self.track_languages.judged(track);
-        let chosen = match tracks_own {
-            _ if self.languages.len() == 1 => 0,
-            Some(language) if preview => language,
+        let (chosen, no_speech_known) = match tracks_own {
+            _ if self.languages.len() == 1 => (0, false),
+            Some(language) if preview => (language, false),
             _ => {
                 let sounds_like = self.sounds_like(audio)?;
                 let language = self.call_language.choose(&sounds_like, speech_s, preview, tracks_own);
                 self.track_languages.heard(track, language, speech_s);
-                language
+                (language, true)
             }
         };
+        self.hear_in(audio, chosen, speech_s, preview, stoppable, no_speech_known)
+    }
+
+    fn hear_in(
+        &mut self,
+        audio: &[f32],
+        chosen: usize,
+        speech_s: f32,
+        preview: bool,
+        stoppable: bool,
+        no_speech_known: bool,
+    ) -> Result<Outcome, String> {
         let language = self.languages[chosen].clone();
-        let heard = self.run(audio, &language, stoppable)?;
-        if guessed(&self.word_probabilities(), speech_s, preview) {
+        let (heard, _) = self.run(audio, &language, stoppable, no_speech_known)?;
+        if guessed(&self.word_probabilities(no_speech_known), speech_s, preview) {
             return Ok(Outcome::Said(String::new()));
         }
         Ok(heard)
     }
 
-    fn word_probabilities(&self) -> Vec<f32> {
+    fn hear_final(&mut self, audio: &[f32], track: Track, speech_s: f32, stoppable: bool) -> Result<Outcome, String> {
+        let tracks_own = self.track_languages.judged(track);
+        let expected = self.call_language.expected(tracks_own);
+        let language = self.languages[expected].clone();
+        let (heard, windows) = self.run(audio, &language, stoppable, false)?;
+        let Outcome::Said(text) = heard else {
+            return Ok(heard);
+        };
+        if windows != 1 {
+            return self.hear_language_first(audio, track, speech_s, false, stoppable);
+        }
+        let words = self.word_probabilities(false);
+        let (sounds_like, no_speech) = self.read_first_window()?;
+        let chosen = self.call_language.choose(&sounds_like, speech_s, false, tracks_own);
+        self.track_languages.heard(track, chosen, speech_s);
+        if chosen != expected {
+            return self.hear_in(audio, chosen, speech_s, false, stoppable, true);
+        }
+        if no_speech > INVENTED_ON_SILENCE || guessed(&words, speech_s, false) {
+            return Ok(Outcome::Said(String::new()));
+        }
+        Ok(Outcome::Said(text))
+    }
+
+    fn read_first_window(&mut self) -> Result<(Vec<f32>, f32), String> {
+        let logits = self
+            .state
+            .decode(&[self.start_token], 0, THREADS)
+            .and_then(|_| self.state.get_logits())
+            .map_err(|e| format!("One sentence was skipped: its language could not be identified ({e})."))?;
+        let likelihood = language_likelihood(logits, &self.language_tokens);
+        Ok((self.scores(&likelihood), probability(logits, self.no_speech_token)))
+    }
+
+    fn word_probabilities(&self, no_speech_known: bool) -> Vec<f32> {
         let mut probabilities = Vec::new();
-        for segment in self.spoken_segments() {
+        for segment in self.spoken_segments(no_speech_known) {
             let tokens = (0..segment.n_tokens()).filter_map(|n| segment.get_token(n));
             let words = tokens.filter(|token| token.token_id() < self.first_token_that_is_no_word);
             probabilities.extend(words.map(|token| token.token_probability()));
@@ -134,8 +206,8 @@ impl Transcriber {
         probabilities
     }
 
-    fn spoken_segments(&self) -> impl Iterator<Item = WhisperSegment<'_>> {
-        self.state.as_iter().filter(|segment| segment.no_speech_probability() <= INVENTED_ON_SILENCE)
+    fn spoken_segments(&self, no_speech_known: bool) -> impl Iterator<Item = WhisperSegment<'_>> {
+        self.state.as_iter().filter(move |segment| !no_speech_known || segment.no_speech_probability() <= INVENTED_ON_SILENCE)
     }
 
     fn sounds_like(&mut self, audio: &[f32]) -> Result<Vec<f32>, String> {
@@ -144,16 +216,20 @@ impl Transcriber {
             .pcm_to_mel(audio, THREADS)
             .and_then(|_| self.state.lang_detect(0, THREADS))
             .map_err(|e| format!("One sentence was skipped: its language could not be identified ({e})."))?;
+        Ok(self.scores(&likelihood))
+    }
+
+    fn scores(&self, likelihood: &[f32]) -> Vec<f32> {
         let score = |language: &String| {
             whisper_rs::get_lang_id(language).and_then(|id| likelihood.get(id as usize).copied()).unwrap_or(0.0)
         };
-        Ok(self.languages.iter().map(score).collect())
+        self.languages.iter().map(score).collect()
     }
 
-    fn run(&mut self, audio: &[f32], language: &str, stoppable: bool) -> Result<Outcome, String> {
+    fn run(&mut self, audio: &[f32], language: &str, stoppable: bool, no_speech_known: bool) -> Result<(Outcome, u32), String> {
         let stopped = || stoppable && self.final_waiting.load(Ordering::Relaxed);
         if stopped() {
-            return Ok(Outcome::StoppedForAFinal);
+            return Ok((Outcome::StoppedForAFinal, 0));
         }
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_language(Some(language));
@@ -165,6 +241,14 @@ impl Transcriber {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        if !no_speech_known {
+            params.set_no_speech_thold(WHISPER_NEVER_DROPS_FOR_SILENCE);
+        }
+        let mut windows = 0u32;
+        unsafe {
+            params.set_start_encoder_callback(Some(count_window));
+            params.set_start_encoder_callback_user_data((&raw mut windows).cast());
+        }
         if stoppable {
             unsafe {
                 params.set_abort_callback(Some(a_final_is_waiting));
@@ -173,15 +257,37 @@ impl Transcriber {
         }
         let ran = self.state.full(params, audio);
         if ran.is_err() && stopped() {
-            return Ok(Outcome::StoppedForAFinal);
+            return Ok((Outcome::StoppedForAFinal, windows));
         }
         ran.map_err(|e| format!("One sentence was skipped: transcription failed ({e})."))?;
         let mut text = String::new();
-        for segment in self.spoken_segments() {
+        for segment in self.spoken_segments(no_speech_known) {
             text.push_str(&segment.to_str_lossy().map_err(|e| format!("One sentence was skipped: its text could not be read ({e})."))?);
         }
-        Ok(Outcome::Said(text.trim().to_string()))
+        Ok((Outcome::Said(text.trim().to_string()), windows))
     }
+}
+
+fn language_likelihood(logits: &[f32], language_tokens: &[WhisperTokenId]) -> Vec<f32> {
+    let mut ranked: Vec<(f64, usize)> =
+        language_tokens.iter().enumerate().map(|(id, token)| (f64::from(logits[*token as usize]), id)).collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let highest = ranked.first().map_or(0.0, |(logit, _)| *logit);
+    ranked.iter_mut().for_each(|(logit, _)| *logit = (*logit - highest).exp());
+    let total: f64 = ranked.iter().map(|(share, _)| share).sum();
+    let mut likelihood = vec![0.0; language_tokens.len()];
+    for (share, id) in ranked {
+        likelihood[id] = (share / total) as f32;
+    }
+    likelihood
+}
+
+fn probability(logits: &[f32], token: WhisperTokenId) -> f32 {
+    let highest = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let total: f32 = logits.iter().filter(|logit| **logit > f32::NEG_INFINITY).map(|logit| (logit - highest).exp()).sum();
+    let log_total = total.ln() + highest;
+    let logit = logits[token as usize];
+    if logit > f32::NEG_INFINITY { (logit - log_total).exp() } else { 0.0 }
 }
 
 fn guessed(word_probabilities: &[f32], speech_s: f32, preview: bool) -> bool {
@@ -296,11 +402,16 @@ mod tests {
             .collect()
     }
 
+    fn model() -> (Config, Engine) {
+        let config = Config::default();
+        let engine = Engine::load(&config.model).unwrap();
+        (config, engine)
+    }
+
     #[test]
     #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
     fn an_unclear_sound_heard_again_in_the_same_session_gives_the_same_text() {
-        let config = Config::default();
-        let engine = Engine::load(&config.model).unwrap();
+        let (config, engine) = model();
         let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
         for sound in [humming(220.0, 1.5, 1.6), humming(140.0, 4.0, 3.0), humming(180.0, 4.0, 3.0)] {
             let texts: Vec<Outcome> = (0..6).map(|_| transcriber.hear(&sound, Track::Mic, false, false).unwrap()).collect();
@@ -311,12 +422,63 @@ mod tests {
     #[test]
     #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
     fn a_short_silence_gives_no_line_once_the_call_has_settled_on_a_language() {
-        let config = Config::default();
-        let engine = Engine::load(&config.model).unwrap();
+        let (config, engine) = model();
         let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
         transcriber.call_language.choose(&[0.98, 0.01], 4.0, false, None);
         let silence = vec![0.0; RATE as usize];
         assert_eq!(transcriber.hear(&silence, Track::Mic, false, false).unwrap(), Outcome::Said(String::new()));
+    }
+
+    #[test]
+    #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
+    fn reading_the_first_window_after_a_decode_gives_the_text_language_and_silence_scores_a_detection_first_gives() {
+        let (config, engine) = model();
+        let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
+        let silence = vec![0.0; SHORTEST_INPUT];
+        for sound in [silence, humming(220.0, 1.5, 1.6), humming(140.0, 4.0, 3.0), humming(180.0, 4.0, 8.0)] {
+            let detected = transcriber.sounds_like(&sound).unwrap();
+            let (text_after_detection, _) = transcriber.run(&sound, &config.languages[0], false, false).unwrap();
+            let no_speech_after_detection: Vec<f32> = transcriber.state.as_iter().map(|s| s.no_speech_probability()).collect();
+            let (text_decoded_first, windows) = transcriber.run(&sound, &config.languages[0], false, false).unwrap();
+            let (read, no_speech) = transcriber.read_first_window().unwrap();
+            assert_eq!(windows, 1);
+            assert_eq!(text_decoded_first, text_after_detection);
+            assert_eq!(read, detected);
+            assert!(no_speech_after_detection.iter().all(|p| *p == no_speech), "{no_speech_after_detection:?} {no_speech}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
+    fn a_piece_longer_than_one_window_is_heard_as_if_its_language_were_detected_first() {
+        let (config, engine) = model();
+        let sound = humming(160.0, 3.0, 40.0);
+        let mut counting = engine.transcriber(&config, Arc::default()).unwrap();
+        let (_, windows) = counting.run(&sound, &config.languages[0], false, false).unwrap();
+        assert!(windows > 1, "{windows}");
+        let mut decoding_first = engine.transcriber(&config, Arc::default()).unwrap();
+        let mut detecting_first = engine.transcriber(&config, Arc::default()).unwrap();
+        let speech_s = sound.len() as f32 / RATE;
+        let heard = decoding_first.hear(&sound, Track::Mic, false, false).unwrap();
+        let expected = detecting_first.hear_language_first(&sound, Track::Mic, speech_s, false, false).unwrap();
+        assert_eq!(heard, expected);
+        assert_eq!(decoding_first.call_language, detecting_first.call_language);
+    }
+
+    #[test]
+    #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
+    fn a_draft_right_after_a_silent_final_keeps_its_text() {
+        let (config, engine) = model();
+        let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
+        let silence = vec![0.0; RATE as usize];
+        for (pitch, swells) in [(140.0, 4.0), (180.0, 4.0), (110.0, 2.0)] {
+            let sound = humming(pitch, swells, 3.0);
+            transcriber.hear(&sound, Track::Mic, false, false).unwrap();
+            let draft = transcriber.hear(&sound, Track::Mic, true, false).unwrap();
+            assert_ne!(draft, Outcome::Said(String::new()));
+            assert_eq!(transcriber.hear(&silence, Track::Mic, false, false).unwrap(), Outcome::Said(String::new()));
+            assert_eq!(transcriber.hear(&sound, Track::Mic, true, false).unwrap(), draft);
+        }
     }
 
     fn order(queue: &JobQueue) -> Vec<(Track, u64, bool)> {
