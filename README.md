@@ -14,6 +14,8 @@ Speech recognition runs locally (Whisper large-v3 on the GPU). Written in Rust, 
   of 1.5 seconds or more has set it, shorter replies are written in that language, unless that side of the call last
   spoke another one, and a switch is noticed at the next sentence that long. List your usual language first.
 - A sound shorter than 1.5 seconds that the model could only guess at is left out of the transcript. The audio keeps it.
+- So is a reply that short, in the call's language, whose first word hardly ever follows what was just said: a
+  "Tchau." made up from noise. The audio keeps it.
 - "Copy transcript" puts the whole call on the clipboard, during the call or after it, ready to paste into an AI chat.
 - Claude desktop can read the call in progress and search past calls through the bundled MCP server.
 
