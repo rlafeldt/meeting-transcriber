@@ -171,11 +171,10 @@ impl Transcriber {
         if guessed(&self.word_probabilities(no_speech_known), speech_s, preview) {
             return Ok(Outcome::Said(String::new()));
         }
-        let Outcome::Said(text) = heard else { return Ok(heard) };
-        if preview {
-            return Ok(Outcome::Said(text));
+        match heard {
+            Outcome::Said(text) if !preview => Ok(self.keep_if_it_fits(text, speech_s, chosen, no_speech_known)),
+            heard => Ok(heard),
         }
-        self.keep_if_it_fits(text, speech_s, chosen, no_speech_known)
     }
 
     fn hear_final(&mut self, audio: &[f32], track: Track, speech_s: f32, stoppable: bool) -> Result<Outcome, String> {
@@ -199,17 +198,13 @@ impl Transcriber {
         if no_speech > INVENTED_ON_SILENCE || guessed(&words, speech_s, false) {
             return Ok(Outcome::Said(String::new()));
         }
-        self.keep_if_it_fits(text, speech_s, chosen, false)
+        Ok(self.keep_if_it_fits(text, speech_s, chosen, false))
     }
 
-    fn keep_if_it_fits(&mut self, text: String, speech_s: f32, chosen: usize, no_speech_known: bool) -> Result<Outcome, String> {
-        let fits = match self.last_lines.joined() {
-            Some(before) if worth_checking(&text, speech_s, chosen, self.call_language.expected(None)) => {
-                self.first_word_fits_after(&before, chosen, no_speech_known)?
-            }
-            _ => true,
-        };
-        Ok(Outcome::Said(self.last_lines.keep(text, fits)))
+    fn keep_if_it_fits(&mut self, text: String, speech_s: f32, chosen: usize, no_speech_known: bool) -> Outcome {
+        let fits = !worth_checking(&text, speech_s, chosen, self.call_language.expected(None))
+            || self.last_lines.joined().is_none_or(|before| self.first_word_fits_after(&before, chosen, no_speech_known));
+        Outcome::Said(self.last_lines.keep(text, fits))
     }
 
     fn read_first_window(&mut self) -> Result<(Vec<f32>, f32), String> {
@@ -223,32 +218,36 @@ impl Transcriber {
     }
 
     fn word_probabilities(&self, no_speech_known: bool) -> Vec<f32> {
-        self.spoken_words(no_speech_known).map(|(_, probability)| probability).collect()
+        let mut probabilities = Vec::new();
+        for segment in self.spoken_segments(no_speech_known) {
+            let tokens = (0..segment.n_tokens()).filter_map(|n| segment.get_token(n));
+            let words = tokens.filter(|token| token.token_id() < self.first_token_that_is_no_word);
+            probabilities.extend(words.map(|token| token.token_probability()));
+        }
+        probabilities
     }
 
-    fn spoken_words(&self, no_speech_known: bool) -> impl Iterator<Item = (WhisperTokenId, f32)> + '_ {
-        self.spoken_segments(no_speech_known).flat_map(move |segment| {
-            (0..segment.n_tokens())
-                .filter_map(|n| segment.get_token(n))
-                .filter(|token| token.token_id() < self.first_token_that_is_no_word)
-                .map(|token| (token.token_id(), token.token_probability()))
-                .collect::<Vec<_>>()
+    fn first_spoken_token(&self, no_speech_known: bool) -> Option<WhisperTokenId> {
+        self.spoken_segments(no_speech_known).find_map(|segment| {
+            let tokens = (0..segment.n_tokens()).filter_map(|n| segment.get_token(n));
+            tokens.map(|token| token.token_id()).find(|id| *id < self.first_token_that_is_no_word)
         })
     }
 
-    fn first_word_fits_after(&mut self, before: &str, chosen: usize, no_speech_known: bool) -> Result<bool, String> {
-        let Some((first, _)) = self.spoken_words(no_speech_known).next() else { return Ok(true) };
-        let failed = |e| format!("One sentence was skipped: it could not be checked against what was just said ({e}).");
+    fn first_word_fits_after(&mut self, before: &str, chosen: usize, no_speech_known: bool) -> bool {
+        let Some(first) = self.first_spoken_token(no_speech_known) else { return true };
+        let Some(language) = whisper_rs::get_lang_id(&self.languages[chosen]) else { return true };
         let before = format!(" {before}");
-        let said = self.ctx.tokenize(&before, before.len() + 1).map_err(failed)?;
-        let Some(language) = whisper_rs::get_lang_id(&self.languages[chosen]) else { return Ok(true) };
+        let Ok(said) = self.ctx.tokenize(&before, before.len() + 1) else { return true };
         let mut prompt = vec![self.ctx.token_prev()];
         prompt.extend(&said[said.len().saturating_sub(MOST_PROMPT_TOKENS)..]);
         prompt.extend([self.start_token, self.ctx.token_lang(language), self.ctx.token_transcribe()]);
-        self.state.decode(&prompt, 0, THREADS).map_err(failed)?;
-        self.state.decode(&[self.ctx.token_beg()], prompt.len(), THREADS).map_err(failed)?;
-        let logits = self.state.get_logits().map_err(failed)?;
-        Ok(fits_after(&softmax(logits), &self.words, first))
+        let logits = self
+            .state
+            .decode(&prompt, 0, THREADS)
+            .and_then(|_| self.state.decode(&[self.ctx.token_beg()], prompt.len(), THREADS))
+            .and_then(|_| self.state.get_logits());
+        logits.map_or(true, |logits| fits_after(logits, &self.words, first))
     }
 
     fn spoken_segments(&self, no_speech_known: bool) -> impl Iterator<Item = WhisperSegment<'_>> {
@@ -314,7 +313,7 @@ impl Transcriber {
 }
 
 #[derive(Default)]
-struct LastLines(VecDeque<String>);
+struct LastLines(Vec<String>);
 
 impl LastLines {
     fn keep(&mut self, text: String, fits: bool) -> String {
@@ -323,29 +322,25 @@ impl LastLines {
         }
         if !text.is_empty() {
             if self.0.len() == LINES_REMEMBERED {
-                self.0.pop_front();
+                self.0.remove(0);
             }
-            self.0.push_back(text.clone());
+            self.0.push(text.clone());
         }
         text
     }
 
     fn joined(&self) -> Option<String> {
-        (!self.0.is_empty()).then(|| self.0.iter().map(String::as_str).collect::<Vec<_>>().join(" "))
+        (!self.0.is_empty()).then(|| self.0.join(" "))
     }
 }
 
-fn softmax(logits: &[f32]) -> Vec<f32> {
+fn fits_after(logits: &[f32], words: &[String], first: WhisperTokenId) -> bool {
     let most = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let weights: Vec<f32> = logits.iter().map(|logit| (logit - most).exp()).collect();
-    let total: f32 = weights.iter().sum();
-    weights.into_iter().map(|weight| weight / total).collect()
-}
-
-fn fits_after(probabilities: &[f32], words: &[String], first: WhisperTokenId) -> bool {
-    let Some(first_word) = words.get(first as usize) else { return true };
-    let likelihood: f32 = words.iter().zip(probabilities).filter(|(word, _)| *word == first_word).map(|(_, p)| p).sum();
-    likelihood >= LEAST_LIKELY_FIRST_WORD
+    let weight = |logit: &f32| (logit - most).exp();
+    let total: f32 = logits.iter().map(weight).sum();
+    let first_word = &words[first as usize];
+    let as_first_word: f32 = logits.iter().zip(words).filter(|(_, word)| *word == first_word).map(|(logit, _)| weight(logit)).sum();
+    as_first_word / total >= LEAST_LIKELY_FIRST_WORD
 }
 
 fn worth_checking(text: &str, speech_s: f32, language: usize, call_language: usize) -> bool {
@@ -479,9 +474,10 @@ mod tests {
     #[test]
     fn a_short_final_whose_first_word_does_not_fit_what_was_just_said_gives_no_line() {
         let words: Vec<String> = ["tchau", "tchau", "sim", "obrigado"].map(String::from).into();
-        assert!(!fits_after(&[0.012, 0.007, 0.9, 0.081], &words, 0));
-        assert!(fits_after(&[0.012, 0.009, 0.9, 0.079], &words, 1));
-        assert!(fits_after(&[0.012, 0.007, 0.9, 0.081], &words, 3));
+        let logits = |probabilities: [f32; 4]| probabilities.map(f32::ln);
+        assert!(!fits_after(&logits([0.012, 0.007, 0.9, 0.081]), &words, 0));
+        assert!(fits_after(&logits([0.012, 0.009, 0.9, 0.079]), &words, 1));
+        assert!(fits_after(&logits([0.012, 0.007, 0.9, 0.081]), &words, 3));
         assert_eq!(LastLines::default().keep("Tchau.".into(), false), "");
     }
 
