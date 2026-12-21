@@ -15,6 +15,7 @@ use crate::asr::{Job, JobQueue, LazyEngine, Outcome, fits_in};
 use crate::capture::{self, Captured};
 use crate::config::Config;
 use crate::conversation::{Conversation, Relabel};
+use crate::loudspeakers::Loudspeakers;
 use crate::meeting::{Meetings, Roster};
 use crate::resample::Resampler;
 use crate::segmenter::{Speech, Tuning, decide};
@@ -22,10 +23,10 @@ use crate::store::{self, CallPaths, Header, Line, Status};
 use crate::unthrottled::Unthrottled;
 use crate::voice::{Turn, TurnReader, cut};
 use crate::voices::Voices;
-use crate::{RATE, SAMPLE_RATE, Track};
+use crate::{RATE, SAMPLE_RATE, Track, rms};
 
 pub const SENTENCE_PADDING: f32 = 0.15;
-const ANALYSIS_INTERVAL: Duration = Duration::from_millis(400);
+pub(crate) const ANALYSIS_INTERVAL: Duration = Duration::from_millis(400);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(1000);
 const LEVEL_INTERVAL: Duration = Duration::from_millis(150);
 const HEADER_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -62,6 +63,7 @@ struct Shared {
     started: DateTime<Local>,
     t0: Instant,
     conversation: Mutex<Conversation>,
+    loudspeakers: Mutex<Loudspeakers>,
     voices_readable: bool,
     sink: Sink,
 }
@@ -214,6 +216,7 @@ impl Session {
             started,
             t0: Instant::now(),
             conversation: Mutex::new(conversation),
+            loudspeakers: Mutex::default(),
             voices_readable,
             sink,
         });
@@ -342,22 +345,30 @@ impl RecordedCall {
             return Err("The transcript file was changed or moved, so the name was not saved there. Edit the file directly.".into());
         }
         let shared = self.shared.clone();
-        let changes = shared.conversation.lock().unwrap().rename(line_id, to);
-        self.save()?;
-        shared.announce(changes, &shared.conversation.lock().unwrap());
+        let mut conversation = shared.conversation.lock().unwrap();
+        let mut renamed = conversation.clone();
+        let changes = renamed.rename(line_id, to);
+        self.write(&renamed).map_err(|e| format!("The name was not saved: {e}"))?;
+        *conversation = renamed;
+        shared.announce(changes, &conversation);
         Ok(())
     }
 
     fn save(&mut self) -> Result<(), String> {
-        let conversation = self.shared.conversation.lock().unwrap();
+        let shared = self.shared.clone();
+        let conversation = shared.conversation.lock().unwrap();
+        self.write(&conversation)
+    }
+
+    fn write(&mut self, conversation: &Conversation) -> Result<(), String> {
         if conversation.is_empty() {
             return Ok(());
         }
         let path = &self.shared.paths.transcript;
-        let text = self.shared.text(Status::Complete, self.duration_s, &self.recorded, &conversation);
+        let text = self.shared.text(Status::Complete, self.duration_s, &self.recorded, conversation);
         store::write_atomic(path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
         self.saved_text = Some(text);
-        self.shared.remember_voices(&conversation);
+        self.shared.remember_voices(conversation);
         Ok(())
     }
 }
@@ -551,6 +562,7 @@ impl TrackWorker {
                 Ok(Captured::Audio { samples, rate, at }) => self.take(&samples, rate, at),
                 Ok(Captured::Restarted) => {
                     self.finish_pending();
+                    self.shared.loudspeakers.lock().unwrap().restarted();
                     self.resampler = None;
                     self.realign = true;
                 }
@@ -624,13 +636,14 @@ impl TrackWorker {
         self.pending.extend_from_slice(&resampled);
         if self.last_level.elapsed() >= LEVEL_INTERVAL {
             self.last_level = Instant::now();
-            let level = (resampled.iter().map(|x| x * x).sum::<f32>() / resampled.len() as f32).sqrt();
+            let level = rms(&resampled);
             (self.shared.sink)(Event::Level { track: self.track, level });
         }
     }
 
     fn write(&mut self, samples: &[f32]) {
         self.written += samples.len() as u64;
+        self.shared.loudspeakers.lock().unwrap().hear(self.track, samples);
         let Some(wav) = self.wav.as_mut() else { return };
         let mut result = samples
             .iter()
@@ -650,19 +663,20 @@ impl TrackWorker {
             return;
         }
         self.last_analysis = Instant::now();
-        let buffered = self.pending.len() as f32 / RATE;
-        let speech = self.detect();
+        let heard = self.heard();
+        let buffered = heard.len() as f32 / RATE;
+        let speech = self.detect(&heard);
         let tuning = Tuning::default();
         let decision = decide(&speech, buffered, &tuning);
         let draft_held = decision.ongoing_from.is_none()
             && decide(&speech, buffered, &Tuning { open_segment_gap: f32::INFINITY, ..tuning }).ongoing_from.is_some();
-        self.submit_finished(&decision.finalize);
+        self.submit_finished(&heard, &decision.finalize);
         let due = preview_due(self.last_preview, self.next_id, Instant::now());
         if let Some(from) = decision.ongoing_from
             && due
         {
             self.last_preview = Some((self.next_id, Instant::now()));
-            self.submit(from, buffered, true);
+            self.submit(&heard, from, buffered, true);
         } else if draft_held && preview_due([self.last_preview, self.last_held].into_iter().flatten().max_by_key(|(_, at)| *at), self.next_id, Instant::now()) {
             self.last_held = Some((self.next_id, Instant::now()));
             (self.shared.sink)(Event::DraftHeld { id: format!("{}-{}", self.track.file_tag(), self.next_id), track: self.track });
@@ -672,40 +686,49 @@ impl TrackWorker {
     }
 
     fn finish_pending(&mut self) {
-        let speech = self.detect();
-        self.submit_finished(&decide(&speech, self.pending.len() as f32 / RATE, &Tuning::nothing_more_will_come()).finalize);
+        let heard = self.heard();
+        let speech = self.detect(&heard);
+        self.submit_finished(&heard, &decide(&speech, heard.len() as f32 / RATE, &Tuning::nothing_more_will_come()).finalize);
         self.drop_front(self.pending.len());
         self.analysed = 0;
     }
 
-    fn detect(&mut self) -> Vec<Speech> {
+    fn heard(&self) -> Vec<f32> {
+        let mut heard = self.pending.clone();
+        if self.track == Track::Mic {
+            self.shared.loudspeakers.lock().unwrap().leave_out(&mut heard, self.pending_start);
+        }
+        heard
+    }
+
+    fn detect(&mut self, heard: &[f32]) -> Vec<Speech> {
         let Some(vad) = self.vad.as_mut() else { return Vec::new() };
-        if self.pending.len() < SAMPLE_RATE as usize / 4 {
+        if heard.len() < SAMPLE_RATE as usize / 4 {
             return Vec::new();
         }
         let mut params = WhisperVadParams::new();
         params.set_min_silence_duration(400);
         params.set_max_speech_duration(12.0);
         params.set_speech_pad(100);
-        match vad.segments_from_samples(params, &self.pending) {
+        match vad.segments_from_samples(params, heard) {
             Ok(segments) => {
-                let buffered = self.pending.len() as f32 / RATE;
+                let buffered = heard.len() as f32 / RATE;
                 segments.map(|s| Speech { start: s.start / 100.0, end: (s.end / 100.0).min(buffered) }).collect()
             }
             Err(_) => Vec::new(),
         }
     }
 
-    fn submit_finished(&mut self, sentences: &[Speech]) {
+    fn submit_finished(&mut self, heard: &[f32], sentences: &[Speech]) {
         for sentence in sentences {
-            self.submit(sentence.start, sentence.end, false);
+            self.submit(heard, sentence.start, sentence.end, false);
             self.next_id += 1;
         }
     }
 
-    fn submit(&self, start: f32, end: f32, partial: bool) {
+    fn submit(&self, heard: &[f32], start: f32, end: f32, partial: bool) {
         let from = ((start - SENTENCE_PADDING).max(0.0) * RATE) as usize;
-        let to = (((end + SENTENCE_PADDING) * RATE) as usize).min(self.pending.len());
+        let to = (((end + SENTENCE_PADDING) * RATE) as usize).min(heard.len());
         if to <= from {
             return;
         }
@@ -714,7 +737,7 @@ impl TrackWorker {
             id: self.next_id,
             start_s: (self.pending_start + from as u64) as f32 / RATE,
             speech_s: end - start,
-            samples: self.pending[from..to].to_vec(),
+            samples: heard[from..to].to_vec(),
             partial,
             asked: Instant::now(),
         });
@@ -771,6 +794,7 @@ mod tests {
             started,
             t0: Instant::now(),
             conversation: Mutex::new(conversation),
+            loudspeakers: Mutex::default(),
             voices_readable: true,
             sink,
         }
@@ -961,6 +985,29 @@ mod tests {
     }
 
     #[test]
+    fn the_recording_keeps_the_sound_the_text_leaves_out() {
+        use crate::loudspeakers::tests::{ANALYSIS_STEP, played_back, talk};
+        let folder = folder("recording-keeps-echo");
+        store::private_dir(&folder.0).unwrap();
+        let shared = Arc::new(shared(&folder, Conversation::new("Me", "Other side", Voices::default()), Arc::new(|_| {})));
+        let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let recording = folder.0.join("mic.wav");
+        let wav = hound::WavWriter::create(&recording, spec).unwrap();
+        let mut mic = TrackWorker::new(Track::Mic, shared.clone(), Arc::default(), wav, Arc::default());
+        let call = talk(30.0, 1, 0.05);
+        shared.loudspeakers.lock().unwrap().hear(Track::System, &call);
+        for chunk in played_back(&call, 17.0, 0.3).chunks(ANALYSIS_STEP) {
+            mic.take(chunk, SAMPLE_RATE, shared.t0);
+        }
+        let heard = mic.heard();
+        mic.wav.take().unwrap().finalize().unwrap();
+        let recorded: Vec<i16> = hound::WavReader::open(&recording).unwrap().samples::<i16>().map(Result::unwrap).collect();
+        assert_eq!(recorded, mic.pending.iter().map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16).collect::<Vec<_>>());
+        let left_out = (0..heard.len()).filter(|i| heard[*i] == 0.0 && recorded[*i] != 0).count();
+        assert!(left_out as f32 > 0.3 * heard.len() as f32);
+    }
+
+    #[test]
     fn naming_the_only_unnamed_speaker_updates_the_file_and_remembers_the_voice() {
         let folder = folder("name");
         let mut call = recorded_call(&folder);
@@ -970,6 +1017,24 @@ mod tests {
         assert!(saved(&call).contains("] Ana: Bom dia."));
         assert!(!saved(&call).contains(meeting_router::NAMES_PENDING));
         assert_eq!(Voices::load(&folder.0.join("voices.json")).unwrap().names(), ["Ana"]);
+    }
+
+    #[test]
+    fn a_rename_that_cannot_be_saved_leaves_the_old_name_in_the_copy_the_file_and_the_voices_until_it_can() {
+        let folder = folder("rename-not-saved");
+        let mut call = recorded_call(&folder);
+        let saved = |call: &RecordedCall| std::fs::read_to_string(&call.shared.paths.transcript).unwrap();
+        let (copied_before, saved_before) = (call.plain_text(), saved(&call));
+        let only_readable = |mode| std::fs::set_permissions(&folder.0, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        only_readable(0o500);
+        assert!(call.rename("system-1", "Ana").unwrap_err().starts_with("The name was not saved: "));
+        assert_eq!(saved(&call), saved_before);
+        assert_eq!(call.plain_text(), copied_before);
+        assert_eq!(call.summary().unnamed, ["Other side"]);
+        assert!(Voices::load(&folder.0.join("voices.json")).unwrap().names().is_empty());
+        only_readable(0o700);
+        call.rename("system-1", "Ana").unwrap();
+        assert!(saved(&call).contains("] Ana: Bom dia.") && call.plain_text().unwrap().contains("] Ana: Bom dia."));
     }
 
     #[test]
