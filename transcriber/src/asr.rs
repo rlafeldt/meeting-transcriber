@@ -402,11 +402,16 @@ mod tests {
             .collect()
     }
 
+    fn model() -> (Config, Engine) {
+        let config = Config::default();
+        let engine = Engine::load(&config.model).unwrap();
+        (config, engine)
+    }
+
     #[test]
     #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
     fn an_unclear_sound_heard_again_in_the_same_session_gives_the_same_text() {
-        let config = Config::default();
-        let engine = Engine::load(&config.model).unwrap();
+        let (config, engine) = model();
         let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
         for sound in [humming(220.0, 1.5, 1.6), humming(140.0, 4.0, 3.0), humming(180.0, 4.0, 3.0)] {
             let texts: Vec<Outcome> = (0..6).map(|_| transcriber.hear(&sound, Track::Mic, false, false).unwrap()).collect();
@@ -417,23 +422,16 @@ mod tests {
     #[test]
     #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
     fn a_short_silence_gives_no_line_once_the_call_has_settled_on_a_language() {
-        let config = Config::default();
-        let engine = Engine::load(&config.model).unwrap();
+        let (config, engine) = model();
         let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
         transcriber.call_language.choose(&[0.98, 0.01], 4.0, false, None);
         let silence = vec![0.0; RATE as usize];
         assert_eq!(transcriber.hear(&silence, Track::Mic, false, false).unwrap(), Outcome::Said(String::new()));
     }
 
-    fn model() -> (Config, Engine) {
-        let config = Config::default();
-        let engine = Engine::load(&config.model).unwrap();
-        (config, engine)
-    }
-
     #[test]
     #[ignore = "needs the speech model; run with: cargo test --release -p transcriber -- --ignored"]
-    fn a_final_decoded_before_its_language_is_read_says_what_one_detected_first_says() {
+    fn reading_the_first_window_after_a_decode_gives_the_text_language_and_silence_scores_a_detection_first_gives() {
         let (config, engine) = model();
         let mut transcriber = engine.transcriber(&config, Arc::default()).unwrap();
         let silence = vec![0.0; SHORTEST_INPUT];
@@ -464,7 +462,7 @@ mod tests {
         let heard = decoding_first.hear(&sound, Track::Mic, false, false).unwrap();
         let expected = detecting_first.hear_language_first(&sound, Track::Mic, speech_s, false, false).unwrap();
         assert_eq!(heard, expected);
-        assert_eq!(format!("{:?}", decoding_first.call_language), format!("{:?}", detecting_first.call_language));
+        assert_eq!(decoding_first.call_language, detecting_first.call_language);
     }
 
     #[test]

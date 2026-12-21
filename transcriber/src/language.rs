@@ -9,7 +9,7 @@ pub fn enough_to_judge(speech_s: f32) -> bool {
     speech_s >= ENOUGH_TO_JUDGE_S
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct CallLanguage {
     belief: Vec<f32>,
     settled: bool,
