@@ -400,7 +400,12 @@ fn transcribe(shared: Arc<Shared>, queue: Arc<JobQueue>, engine: Arc<LazyEngine>
         let mut hear = |samples: &[f32], speech_s: f32| {
             calls += 1;
             Ok::<_, String>(match transcriber.hear(samples, job.track, job.partial, stoppable)? {
-                Outcome::Said(text) if !fits_in(&text, speech_s) => Outcome::Said(String::new()),
+                Outcome::Said(text) if !fits_in(&text, speech_s) => {
+                    if !job.partial {
+                        transcriber.forget_last_line();
+                    }
+                    Outcome::Said(String::new())
+                }
                 outcome => outcome,
             })
         };

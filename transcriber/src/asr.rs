@@ -27,7 +27,7 @@ const WHISPER_NEVER_DROPS_FOR_SILENCE: f32 = 2.0;
 
 pub struct Engine {
     ctx: Arc<WhisperContext>,
-    words: Arc<[String]>,
+    word_of_token: Arc<[String]>,
 }
 
 impl Engine {
@@ -46,8 +46,8 @@ impl Engine {
         let ctx = WhisperContext::new_with_params(path, params)
             .map_err(|e| format!("The speech model could not be loaded ({e})."))?;
         let word = |token| ctx.token_to_str_lossy(token).map(|text| text.trim().to_lowercase()).unwrap_or_default();
-        let words = (0..ctx.token_eot()).map(word).collect();
-        Ok(Self { ctx: Arc::new(ctx), words })
+        let word_of_token = (0..ctx.token_eot()).map(word).collect();
+        Ok(Self { ctx: Arc::new(ctx), word_of_token })
     }
 
     pub fn transcriber(&self, config: &Config, final_waiting: Arc<AtomicBool>) -> Result<Transcriber, String> {
@@ -55,7 +55,7 @@ impl Engine {
         Ok(Transcriber {
             state,
             ctx: self.ctx.clone(),
-            words: self.words.clone(),
+            word_of_token: self.word_of_token.clone(),
             last_lines: LastLines::default(),
             first_token_that_is_no_word: self.ctx.token_eot(),
             start_token: self.ctx.token_sot(),
@@ -106,7 +106,7 @@ unsafe extern "C" fn count_window(_: *mut WhisperSysContext, _: *mut WhisperSysS
 pub struct Transcriber {
     state: WhisperState,
     ctx: Arc<WhisperContext>,
-    words: Arc<[String]>,
+    word_of_token: Arc<[String]>,
     last_lines: LastLines,
     first_token_that_is_no_word: WhisperTokenId,
     start_token: WhisperTokenId,
@@ -133,6 +133,10 @@ impl Transcriber {
             return self.hear_final(audio, track, speech_s, stoppable);
         }
         self.hear_language_first(audio, track, speech_s, preview, stoppable)
+    }
+
+    pub fn forget_last_line(&mut self) {
+        self.last_lines.forget_last();
     }
 
     fn hear_language_first(
@@ -247,7 +251,7 @@ impl Transcriber {
             .decode(&prompt, 0, THREADS)
             .and_then(|_| self.state.decode(&[self.ctx.token_beg()], prompt.len(), THREADS))
             .and_then(|_| self.state.get_logits());
-        logits.map_or(true, |logits| fits_after(logits, &self.words, first))
+        logits.map_or(true, |logits| fits_after(logits, &self.word_of_token, first))
     }
 
     fn spoken_segments(&self, no_speech_known: bool) -> impl Iterator<Item = WhisperSegment<'_>> {
@@ -329,18 +333,23 @@ impl LastLines {
         text
     }
 
+    fn forget_last(&mut self) {
+        self.0.pop();
+    }
+
     fn joined(&self) -> Option<String> {
         (!self.0.is_empty()).then(|| self.0.join(" "))
     }
 }
 
-fn fits_after(logits: &[f32], words: &[String], first: WhisperTokenId) -> bool {
+fn fits_after(logits: &[f32], word_of_token: &[String], first: WhisperTokenId) -> bool {
     let most = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let weight = |logit: &f32| (logit - most).exp();
     let total: f32 = logits.iter().map(weight).sum();
-    let first_word = &words[first as usize];
-    let as_first_word: f32 = logits.iter().zip(words).filter(|(_, word)| *word == first_word).map(|(logit, _)| weight(logit)).sum();
-    as_first_word / total >= LEAST_LIKELY_FIRST_WORD
+    let first_word = &word_of_token[first as usize];
+    let as_first_word: f32 = logits.iter().zip(word_of_token).filter(|(_, word)| *word == first_word).map(|(logit, _)| weight(logit)).sum();
+    let share = as_first_word / total;
+    !share.is_finite() || share >= LEAST_LIKELY_FIRST_WORD
 }
 
 fn worth_checking(text: &str, speech_s: f32, language: usize, call_language: usize) -> bool {
@@ -479,6 +488,24 @@ mod tests {
         assert!(fits_after(&logits([0.012, 0.009, 0.9, 0.079]), &words, 1));
         assert!(fits_after(&logits([0.012, 0.007, 0.9, 0.081]), &words, 3));
         assert_eq!(LastLines::default().keep("Tchau.".into(), false), "");
+    }
+
+    #[test]
+    fn a_first_word_whose_chance_cannot_be_read_keeps_its_line() {
+        let words: Vec<String> = ["tchau", "sim", "obrigado"].map(String::from).into();
+        assert!(fits_after(&[0.5f32.ln(), f32::NAN, 0.4f32.ln()], &words, 0));
+        assert!(fits_after(&[f32::NEG_INFINITY; 3], &words, 0));
+        assert!(fits_after(&[f32::INFINITY, 0.0, 0.0], &words, 0));
+    }
+
+    #[test]
+    fn a_final_left_out_for_its_length_is_not_among_the_lines_the_next_is_judged_against() {
+        let mut lines = LastLines::default();
+        for text in ["um", "dois", "Legendas pela comunidade Amara.org Legendas pela comunidade"] {
+            lines.keep(text.into(), true);
+        }
+        lines.forget_last();
+        assert_eq!(lines.joined().as_deref(), Some("um dois"));
     }
 
     #[test]
